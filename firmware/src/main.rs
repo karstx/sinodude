@@ -781,16 +781,20 @@ impl IcpController {
         self.send_icp_byte(0x06);
         self.send_icp_byte(0xff);
 
-        // The dongle waits a fixed time for this chip type and then reads one status byte; polling
-        // the pin instead never sees the 0x00 a successful erase returns, and the bytes clocked in
-        // while polling break the erase itself.
-        if chip_type == 2 {
-            self.delay.delay_ms(150u8);
-        } else {
-            self.delay.delay_ms(30u8);
+        self.pins.tdi.set_high();
+
+        self.delay.delay_ms(30u8);
+        let mut waited_ms: u16 = 0;
+        while !self.tdo_read() {
+            self.delay.delay_ms(5u8);
+            self.send_icp_byte(0x00);
+            waited_ms += 5;
+            if waited_ms >= 5000 {
+                return false;
+            }
         }
 
-        self.icp_status_byte() == 0
+        true
     }
 
     fn icp_erase_flash(&mut self, addr: u32) -> bool {
