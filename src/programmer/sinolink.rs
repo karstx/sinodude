@@ -1399,6 +1399,7 @@ pub struct SinoLinkProgrammer {
     allow_locked: bool,
     identity_hidden: bool,
     stored_custom: Option<Vec<u8>>,
+    stored_option_word_1: Option<[u8; 4]>,
     connected: bool,
     project: Project,
     chip: ChipView,
@@ -1433,6 +1434,7 @@ impl SinoLinkProgrammer {
             allow_locked: false,
             identity_hidden: false,
             stored_custom: None,
+            stored_option_word_1: None,
             connected: false,
             project: Project::default(),
             chip: ChipView::new(part, &default_options(part)),
@@ -1455,9 +1457,9 @@ impl SinoLinkProgrammer {
     /// so it has to be known before the session opens.
     pub fn set_project(&mut self, project: Project) {
         let mut options = default_options(self.part);
-        if let Some(word0) = &project.code_options {
-            let m = word0.len().min(4);
-            options[..m].copy_from_slice(&word0[..m]);
+        if let Some(given) = &project.code_options {
+            let m = given.len().min(8);
+            options[..m].copy_from_slice(&given[..m]);
         }
         self.chip = ChipView::new(self.part, &options);
         self.project = project;
@@ -1523,6 +1525,18 @@ impl SinoLinkProgrammer {
                 CUSTOM_FIELDS_REGION as u16,
             )
             .ok();
+        self.stored_option_word_1 = if self.part.option_byte_count > 4 {
+            self.link
+                .read(
+                    self.chip.customer_block() + 0x100,
+                    self.customer_region(),
+                    4,
+                )
+                .ok()
+                .and_then(|w| w.try_into().ok())
+        } else {
+            None
+        };
         self.report_custom_fields();
         Ok(())
     }
@@ -1574,12 +1588,7 @@ impl SinoLinkProgrammer {
         let off = (self.part.customer_option.address - base) as usize;
         let mut options = custom.get(off..off + count.min(4))?.to_vec();
         if count > 4 {
-            // Option word 1 sits at the customer block + 0x100.
-            let high = self
-                .link
-                .read(base + 0x100, self.customer_region(), (count - 4) as u16)
-                .ok()?;
-            options.extend_from_slice(&high);
+            options.extend_from_slice(&self.stored_option_word_1?);
         }
         Some(options)
     }
@@ -1771,12 +1780,28 @@ impl SinoLinkProgrammer {
         self.write_region(Region::Custom, 0, &data[..n], "eeprom")
     }
 
-    /// Option word 1 for a fresh project: the part's default option bytes 4..8.
+    /// Option bytes 4..8 to leave on the part after a whole-chip erase: the ones given, else the
+    /// ones it had when a write keeps its options, else the part's defaults.
     fn option_word_1(&self) -> Option<[u8; 4]> {
         if self.part.option_byte_count <= 4 {
             return None;
         }
-        Some(default_options(self.part)[4..8].try_into().unwrap())
+        let given = self
+            .project
+            .code_options
+            .as_deref()
+            .and_then(|o| o.get(4..8))
+            .and_then(|w| w.try_into().ok());
+        let kept = self
+            .project
+            .program
+            .then_some(self.stored_option_word_1)
+            .flatten();
+        Some(
+            given
+                .or(kept)
+                .unwrap_or_else(|| default_options(self.part)[4..8].try_into().unwrap()),
+        )
     }
 
     /// The whole-chip erase type. Family 2 reads option word 1 back and widens the erase when its
