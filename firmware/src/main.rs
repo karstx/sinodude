@@ -111,18 +111,8 @@ impl IcpController {
         self.power_off();
     }
 
-    fn set_tdo_pull_up(&mut self, on: bool) {
-        // The TDO pull-up alone keeps some targets alive while their supply is off.
-        let port = unsafe { &*pac::PORTD::ptr() };
-        port.portd().modify(|r, w| unsafe {
-            w.bits(if on { r.bits() | 0x04 } else { r.bits() & !0x04 })
-        });
-    }
-
     fn power_on(&mut self) {
-        // TDO has to be high already when the target powers up, or parts like the SH68F89 never enter ICP.
         self.set_tdo_pull_up(true);
-        self.delay.delay_ms(10u8);
         self.pins.power.set_low();
     }
 
@@ -169,36 +159,38 @@ impl IcpController {
         self.pins.tdo.is_high()
     }
 
+    fn set_tdo_pull_up(&mut self, on: bool) {
+        // The TDO pull-up alone keeps some targets alive while their supply is off.
+        let port = unsafe { &*pac::PORTD::ptr() };
+        port.portd().modify(|r, w| unsafe {
+            w.bits(if on { r.bits() | 0x04 } else { r.bits() & !0x04 })
+        });
+    }
+
     fn set_chip_type(&mut self, chip_type: u8) {
         self.chip_type = Some(chip_type);
     }
 
     fn connect(&mut self) -> bool {
-        // Some parts (the SH79F166A) enter ICP on only some power-ups, so the entry is retried. Each
-        // attempt starts from a power cycle, which also clears a target an aborted session left powered.
-        for _ in 0..5 {
-            self.power_off();
-            self.delay.delay_ms(200u8);
-            self.power_on();
-            self.delay.delay_ms(5u8);
-            if self.enter_icp() {
-                return true;
-            }
-        }
-        false
+        // Entry only works from a power cycle, and an aborted session can leave the target powered.
+        self.power_off();
+        self.delay.delay_ms(250u8);
+        self.delay.delay_ms(50u8);
+        self.power_on();
+        self.enter_icp()
     }
 
     fn enter_icp(&mut self) -> bool {
+        self.tck_high();
         self.tms_high();
         self.tdi_high();
-        self.tck_high();
 
-        self.delay.delay_ms(3u8);
+        self.delay.delay_ms(2u8);
 
         self.tck_low();
-        self.delay_us(2);
+        self.delay_us(1);
         self.tck_high();
-        self.delay_us(50);
+        self.delay_us(32);
 
         // 165 TMS toggles
         for _ in 0..165 {
@@ -232,25 +224,24 @@ impl IcpController {
             self.delay_us(2);
         }
 
-        self.delay_us(8);
+        self.delay_us(5);
 
         self.tms_low();
+        self.shift_out_setup_first(0x96);
 
-        // Enter ICP mode (send mode byte 150)
-        self.mode = Mode::Icp;
-        self.start_mode();
-
-        // 1644 TCK cycles
-        for _ in 0..1644u16 {
-            self.tck_high();
-            self.delay_us(2);
+        for _ in 0..1636u16 {
             self.tck_low();
+            self.delay_us(2);
+            self.tck_high();
             self.delay_us(2);
         }
 
-        self.reset();
-
+        self.delay_us(5);
+        self.tms_high();
+        self.delay_us(2);
+        self.tms_low();
         self.delay_us(10);
+        self.mode = Mode::Ready;
 
         // Verify connection with ping
         if self.check() {
@@ -326,6 +317,21 @@ impl IcpController {
         self.delay_us(2);
         self.tck_low();
         self.delay_us(2);
+    }
+
+    fn shift_out_setup_first(&mut self, mut byte: u8) {
+        for _ in 0..8 {
+            self.tck_low();
+            if byte & 0x80 != 0 {
+                self.tdi_high();
+            } else {
+                self.tdi_low();
+            }
+            self.delay_us(2);
+            self.tck_high();
+            self.delay_us(2);
+            byte <<= 1;
+        }
     }
 
     fn disconnect(&mut self) {
