@@ -135,7 +135,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -176,7 +176,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -246,7 +246,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -300,7 +300,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -313,11 +313,11 @@ fn cli() -> Command {
                         .required(false),
                 )
                 .arg(
-                    arg!(--write_protect <GROUPS> "Write-protect these groups: \"all\", or a list like 1,2,5-6,13")
+                    arg!(--write_protect <GROUPS> "Write-protect these groups: \"all\", or a list like 1,2,5-6,13. What the programmer can still do then depends on the part (some hide their identity entirely); a mass erase clears it")
                         .required(false),
                 )
                 .arg(
-                    arg!(--password <PASSWORD> "Set the customer password (6 bytes hex); unlock later with --key <password>")
+                    arg!(--password <PASSWORD> "Set a password (6 bytes hex). On most parts every operation, mass erase included, then needs --key with the password, and a lost password cannot be recovered")
                         .required(false),
                 ),
         )
@@ -682,15 +682,23 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     },
                 }
 
-                // Write all custom fields in one transaction (use stored values as defaults)
-                programmer.write_custom_fields(
-                    customer_id.as_ref(),
-                    operation_number.as_ref(),
-                    customer_option.as_deref(),
-                    security.as_deref(),
-                    serial_number.as_ref(),
-                    true, // use_stored_defaults
-                )?;
+                let partial = start_addr.is_some() || end_addr.is_some();
+                let fields_given = customer_id.is_some()
+                    || operation_number.is_some()
+                    || customer_option.is_some()
+                    || security.is_some()
+                    || serial_number.is_some();
+                // Sector erase keeps the custom fields; rewriting them on a protected part can fail after the sectors are gone.
+                if !partial || fields_given {
+                    programmer.write_custom_fields(
+                        customer_id.as_ref(),
+                        operation_number.as_ref(),
+                        customer_option.as_deref(),
+                        security.as_deref(),
+                        serial_number.as_ref(),
+                        true,
+                    )?;
+                }
 
                 // Use range write for partial writes, full write otherwise
                 match (start_addr, end_addr) {
@@ -845,6 +853,8 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
             }
             programmer.set_ignore_part_number(sub_matches.get_flag("ignore_part_number"));
             let eeprom_only = sub_matches.get_flag("eeprom");
+            // A mass erase is the only way back from some protection states, so it runs even when the part hides its identity.
+            programmer.set_allow_locked(!eeprom_only && start_addr.is_none() && end_addr.is_none());
             programmer.set_project(Project {
                 erase: true,
                 eeprom_area: eeprom_only,

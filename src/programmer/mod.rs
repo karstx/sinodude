@@ -41,6 +41,7 @@ pub type ProgResult<T> = Result<T, Box<dyn std::error::Error>>;
 pub trait Programmer {
     fn set_unlock_key(&mut self, key: [u8; 8]);
     fn set_ignore_part_number(&mut self, ignore: bool);
+    fn set_allow_locked(&mut self, allow: bool);
     fn set_project(&mut self, project: Project);
     fn read_init(&mut self) -> ProgResult<()>;
     fn write_init(&mut self) -> ProgResult<()>;
@@ -83,6 +84,9 @@ macro_rules! impl_programmer {
             }
             fn set_ignore_part_number(&mut self, ignore: bool) {
                 <$t>::set_ignore_part_number(self, ignore)
+            }
+            fn set_allow_locked(&mut self, allow: bool) {
+                <$t>::set_allow_locked(self, allow)
             }
             fn set_project(&mut self, project: Project) {
                 <$t>::set_project(self, project)

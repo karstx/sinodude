@@ -21,7 +21,7 @@ use atmega_hal::{
 // Power - D6 (output)
 
 // Firmware version
-const VERSION_MAJOR: u8 = 3;
+const VERSION_MAJOR: u8 = 4;
 const VERSION_MINOR: u8 = 0;
 
 // Serial protocol commands
@@ -108,18 +108,32 @@ impl IcpController {
     }
 
     fn init(&mut self) {
-        self.pins.power.set_high();
-        self.pins.tck.set_low();
-        self.pins.tdi.set_low();
-        self.pins.tms.set_low();
+        self.power_off();
+    }
+
+    fn set_tdo_pull_up(&mut self, on: bool) {
+        // The TDO pull-up alone keeps some targets alive while their supply is off.
+        let port = unsafe { &*pac::PORTD::ptr() };
+        port.portd().modify(|r, w| unsafe {
+            w.bits(if on { r.bits() | 0x04 } else { r.bits() & !0x04 })
+        });
     }
 
     fn power_on(&mut self) {
+        // TDO has to be high already when the target powers up, or parts like the SH68F89 never enter ICP.
+        self.set_tdo_pull_up(true);
+        self.delay.delay_ms(10u8);
         self.pins.power.set_low();
     }
 
     fn power_off(&mut self) {
         self.pins.power.set_high();
+        // A signal left high back-powers the target through its pins, so it never sees a power-on reset.
+        self.pins.tck.set_low();
+        self.pins.tdi.set_low();
+        self.pins.tms.set_low();
+        self.mode = Mode::Unset;
+        self.set_tdo_pull_up(false);
         self.connected = false;
     }
 
@@ -160,12 +174,21 @@ impl IcpController {
     }
 
     fn connect(&mut self) -> bool {
-        self.power_on();
+        // Some parts (the SH79F166A) enter ICP on only some power-ups, so the entry is retried. Each
+        // attempt starts from a power cycle, which also clears a target an aborted session left powered.
+        for _ in 0..5 {
+            self.power_off();
+            self.delay.delay_ms(200u8);
+            self.power_on();
+            self.delay.delay_ms(5u8);
+            if self.enter_icp() {
+                return true;
+            }
+        }
+        false
+    }
 
-        // Wait for power stabilization
-        self.delay.delay_ms(5u8);
-
-        // Initial setup: Set TCK, TDI, TMS high
+    fn enter_icp(&mut self) -> bool {
         self.tms_high();
         self.tdi_high();
         self.tck_high();

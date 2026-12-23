@@ -298,6 +298,10 @@ pub enum SinoLinkError {
     PartNumberMismatch { expected: String, actual: String },
     #[error("customer key rejected (or the part did not answer the key check)")]
     KeyRejected,
+    #[error("The part hides its identity: it is write-protected or password-locked. Pass its password with --key, or mass-erase it")]
+    IdentityHidden,
+    #[error("The mass erase did not unlock the part: it is password-protected. Pass its password with --key")]
+    PasswordLocked,
     #[error("dongle replied with {got} bytes, expected at least {want}")]
     ShortReply { want: usize, got: usize },
     #[error("unsupported for this part: {0}")]
@@ -1405,6 +1409,9 @@ pub struct SinoLinkProgrammer {
     cancelled: Arc<AtomicBool>,
     unlock_key: Option<[u8; 8]>,
     ignore_part_number: bool,
+    key_rejected: bool,
+    allow_locked: bool,
+    identity_hidden: bool,
     stored_custom: Option<Vec<u8>>,
     connected: bool,
     project: Project,
@@ -1436,6 +1443,9 @@ impl SinoLinkProgrammer {
             cancelled,
             unlock_key: None,
             ignore_part_number: false,
+            key_rejected: false,
+            allow_locked: false,
+            identity_hidden: false,
             stored_custom: None,
             connected: false,
             project: Project::default(),
@@ -1449,6 +1459,10 @@ impl SinoLinkProgrammer {
 
     pub fn set_ignore_part_number(&mut self, ignore: bool) {
         self.ignore_part_number = ignore;
+    }
+
+    pub fn set_allow_locked(&mut self, allow: bool) {
+        self.allow_locked = allow;
     }
 
     /// What the operation is about to do; the whole project is described in the parameter block,
@@ -1508,7 +1522,8 @@ impl SinoLinkProgrammer {
         // A rejected key does not abort; the later operation on a still-locked part reports it. The
         // read, write and erase frames themselves need no key.
         if let Some(key) = self.unlock_key {
-            if let Err(SinoLinkError::KeyRejected) = self.link.key(&key) {
+            self.key_rejected = matches!(self.link.key(&key), Err(SinoLinkError::KeyRejected));
+            if self.key_rejected {
                 eprintln!("Unlock key rejected: the part may be locked or the key is wrong");
             }
         }
@@ -1522,7 +1537,60 @@ impl SinoLinkProgrammer {
                 CUSTOM_FIELDS_REGION as u16,
             )
             .ok();
+        self.report_custom_fields();
         Ok(())
+    }
+
+    fn report_custom_fields(&self) {
+        let Some(custom) = &self.stored_custom else {
+            return;
+        };
+        let base = self.part.customer_id.address;
+        let field = |addr: u32, len: usize| -> Option<&[u8]> {
+            let off = (addr - base) as usize;
+            custom.get(off..off + len)
+        };
+        if let Some(v) = field(self.part.customer_id.address, 4) {
+            eprintln!("Customer ID: {}", hex_string(v));
+        }
+        if let Some(v) = field(self.part.operation_number.address, 2) {
+            eprintln!("Operation Number: {}", hex_string(v));
+        }
+        let security_len = self.part.security_length();
+        if let Some(v) = field(self.part.security.address, security_len) {
+            if self.part.security_record_format == SecurityRecordFormat::Record19 {
+                let (read, write) = self.part.decode_protection_record(v);
+                let groups = self.part.protect_group_count();
+                let r = read.iter().filter(|&&b| b).count();
+                let w = write.iter().filter(|&&b| b).count();
+                if r == 0 && w == 0 {
+                    eprintln!("Security: unprotected ({} groups)", groups);
+                } else {
+                    eprintln!(
+                        "Security: {}/{} group(s) read-protected, {}/{} write-protected (sinodude security to list them)",
+                        r, groups, w, groups
+                    );
+                }
+            }
+        }
+        if let Some(v) = field(self.part.serial_number.address, 4) {
+            eprintln!("Serial Number: {}", hex_string(v));
+        }
+        let count = self.part.option_byte_count;
+        if let Some(low) = field(self.part.customer_option.address, count.min(4)) {
+            let mut options = low.to_vec();
+            if count > 4 {
+                // Option word 1 sits at the customer block + 0x100.
+                match self
+                    .link
+                    .read(base + 0x100, self.customer_region(), (count - 4) as u16)
+                {
+                    Ok(high) => options.extend_from_slice(&high),
+                    Err(_) => return,
+                }
+            }
+            eprintln!("Code Options: {}", hex_string(&options));
+        }
     }
 
     /// Family 1 keeps its customer block in code space.
@@ -1555,8 +1623,20 @@ impl SinoLinkProgrammer {
         if actual == self.part.part_number {
             return Ok(());
         }
-        // A locked or blank part answers the identity read with all 0x00 or 0xFF: there is no
-        // number to check, so skip rather than fail.
+        // A write-protected or password-locked part hides its identity; a mass erase may still clear it.
+        if actual.iter().all(|&b| b == 0xff) && !self.ignore_part_number {
+            if !self.allow_locked {
+                return Err(if self.unlock_key.is_some() && self.key_rejected {
+                    SinoLinkError::KeyRejected
+                } else {
+                    SinoLinkError::IdentityHidden
+                });
+            }
+            self.identity_hidden = true;
+            eprintln!("The part hides its identity (write-protected or password-locked); trying a mass erase");
+        }
+        // A blank part answers the identity read with all 0x00 or 0xFF: there is no number to
+        // check, so skip rather than fail.
         if actual.iter().all(|&b| b == 0x00) || actual.iter().all(|&b| b == 0xff) {
             eprintln!("No part number read back (locked or blank); skipping the identity check");
             return Ok(());
@@ -1746,7 +1826,11 @@ impl SinoLinkProgrammer {
 
     pub fn mass_erase(&mut self) -> Result<()> {
         let ty = self.whole_chip_erase_type()?;
-        self.erase_with_type(ty)
+        let result = self.erase_with_type(ty);
+        if self.identity_hidden && result.is_err() {
+            return Err(SinoLinkError::PasswordLocked);
+        }
+        result
     }
 
     /// Erase with an explicit `cmd 0x45` type: 1 code (`0xAA`, `0x4B` on ChipType 7), 2 code and

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 // Expected firmware version (must match firmware)
-const EXPECTED_VERSION_MAJOR: u8 = 3;
+const EXPECTED_VERSION_MAJOR: u8 = 4;
 
 // Serial protocol commands (must match firmware)
 mod cmd {
@@ -75,6 +75,7 @@ const CHUNK_SIZE: usize = 1024;
 const EEPROM_PAGE_SIZE: usize = 256;
 const BAUD_RATE: u32 = 115200;
 const TIMEOUT: Duration = Duration::from_secs(5);
+const KEY_ACCEPTED: u8 = 0xc0;
 
 #[derive(Debug, Error)]
 pub enum SinodudeSerialProgrammerError {
@@ -125,8 +126,12 @@ pub enum SinodudeSerialProgrammerError {
         expected: Vec<u8>,
         actual: Vec<u8>,
     },
-    #[error("Unlock key rejected: the target ID reads back all 0xff")]
+    #[error("Unlock key rejected: the part did not accept --key")]
     UnlockKeyRejected,
+    #[error("The part hides its identity: it is write-protected or password-locked. Pass its password with --key, or mass-erase it")]
+    IdentityHidden,
+    #[error("The mass erase did not unlock the part: it is password-protected. Pass its password with --key")]
+    PasswordLocked,
     #[error("Part has no data EEPROM")]
     NoDataEeprom,
     #[error("Part {part} defines no supported protection record format")]
@@ -149,6 +154,9 @@ pub struct SinodudeSerialProgrammer {
     /// True if code options have non-editable bits that differ from defaults (use 0xc3 erase)
     non_default_option_bits: bool,
     unlock_key: Option<[u8; 8]>,
+    key_rejected: bool,
+    allow_locked: bool,
+    identity_hidden: bool,
     ignore_part_number: bool,
     /// Stored custom fields read from device during init
     stored_customer_id: Option<[u8; 4]>,
@@ -177,13 +185,18 @@ impl SinodudeSerialProgrammer {
 
         eprintln!("Opening serial port: {}", port_name);
 
-        let port = serialport::new(port_name, BAUD_RATE)
+        let mut port = serialport::new(port_name, BAUD_RATE)
             .timeout(TIMEOUT)
             .open()
             .map_err(|e| SinodudeSerialProgrammerError::PortOpenError(e.to_string()))?;
 
-        // Give the Arduino time to reset after serial connection
+        // Opening the port only resets the board when the port drops DTR on close; pulse it so an
+        // aborted session never leaves the firmware mid-command or the target powered.
+        let _ = port.write_data_terminal_ready(false);
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = port.write_data_terminal_ready(true);
         std::thread::sleep(Duration::from_secs(2));
+        let _ = port.clear(serialport::ClearBuffer::Input);
 
         Ok(Self {
             port,
@@ -192,6 +205,9 @@ impl SinodudeSerialProgrammer {
             cancelled,
             non_default_option_bits: false,
             unlock_key: None,
+            key_rejected: false,
+            allow_locked: false,
+            identity_hidden: false,
             ignore_part_number: false,
             stored_customer_id: None,
             stored_operation_number: None,
@@ -348,6 +364,11 @@ impl SinodudeSerialProgrammer {
         let id = u16::from_le_bytes(id_bytes);
         eprintln!("Target MCU ID: {:04x}", id);
 
+        if (id == 0xffff || id == 0x0000) && id != self.chip_type.jtag_id {
+            self.check_locked_identity()?;
+            return Ok(());
+        }
+
         let expected_id = self.chip_type.jtag_id;
         if id != expected_id {
             let matching_parts = find_parts_by_jtag_id(id);
@@ -393,13 +414,41 @@ impl SinodudeSerialProgrammer {
         Ok(chip_type)
     }
 
+    // A write-protected or password-locked part hides its JTAG ID or part number.
+    fn check_locked_identity(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
+        let first = !self.identity_hidden;
+        self.identity_hidden = true;
+        // Write protection can keep the identity hidden even after the right key, so a mass erase goes ahead.
+        if self.allow_locked {
+            if first {
+                eprintln!("The part hides its identity (write-protected or password-locked); trying a mass erase");
+            }
+            return Ok(());
+        }
+        if self.unlock_key.is_some() && self.key_rejected {
+            return Err(SinodudeSerialProgrammerError::UnlockKeyRejected);
+        }
+        if !self.ignore_part_number {
+            return Err(SinodudeSerialProgrammerError::IdentityHidden);
+        }
+        Ok(())
+    }
+
+    pub fn set_allow_locked(&mut self, allow: bool) {
+        self.allow_locked = allow;
+    }
+
+    fn product_block_addr(&self) -> Result<u32, SinodudeSerialProgrammerError> {
+        match self.chip_type.custom_block {
+            0x02 => Ok(0x0A00),
+            0x03 => Ok(0x1200),
+            0x04 => Ok(0x2200),
+            _ => Err(SinodudeSerialProgrammerError::OperationFailed),
+        }
+    }
+
     pub fn get_part_number(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
-        let custom_block_addr: u32 = match self.chip_type.custom_block {
-            0x02 => 0x0A00,
-            0x03 => 0x1200,
-            0x04 => 0x2200,
-            _ => return Err(SinodudeSerialProgrammerError::OperationFailed),
-        };
+        let custom_block_addr = self.product_block_addr()?;
         self.send_command(cmd::CMD_READ_CUSTOM_REGION)?;
         self.send_bytes(&custom_block_addr.to_le_bytes())?; // Address
         self.send_bytes(&(16u16.to_le_bytes()))?; // Length
@@ -420,6 +469,11 @@ impl SinodudeSerialProgrammer {
 
         let actual_str = hex_string(&part_number);
         eprintln!("Target Part Number: {}", actual_str);
+
+        if part_number == [0xff; 5] {
+            self.check_locked_identity()?;
+            return Ok(());
+        }
 
         let expected_part_number = self.chip_type.part_number;
         if part_number != expected_part_number {
@@ -586,34 +640,37 @@ impl SinodudeSerialProgrammer {
         Ok(())
     }
 
-    fn send_unlock_key_if_present(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
+    fn send_unlock_key_if_present(
+        &mut self,
+        report: bool,
+    ) -> Result<(), SinodudeSerialProgrammerError> {
         let Some(key) = self.unlock_key else {
             return Ok(());
         };
-        let commit_addr = self.chip_type.customer_option.address;
-        eprintln!("Sending unlock key...");
+        let check_addr = self.product_block_addr()?;
         self.send_command(cmd::CMD_SEND_KEY)?;
         self.send_bytes(&key)?;
-        self.send_bytes(&commit_addr.to_le_bytes())?;
+        self.send_bytes(&check_addr.to_le_bytes())?;
 
         let response = self.read_byte()?;
         if response != cmd::RSP_DATA {
             return Err(SinodudeSerialProgrammerError::InvalidResponse);
         }
-        let _commit = self.read_byte()?;
-
-        self.send_command(cmd::CMD_GET_ID)?;
-        let response = self.read_byte()?;
-        if response != cmd::RSP_DATA {
-            return Err(SinodudeSerialProgrammerError::InvalidResponse);
+        let check = self.read_byte()?;
+        // An unlocked part answers 0xff to any key, so only a locked identity block confirms a rejection.
+        self.key_rejected = check != KEY_ACCEPTED;
+        // The check byte only reads reliably once the chip type is configured.
+        if !report {
+            return Ok(());
         }
-        let lo = self.read_byte()?;
-        let hi = self.read_byte()?;
-        let id = u16::from_le_bytes([lo, hi]);
-        if id == 0xffff {
-            return Err(SinodudeSerialProgrammerError::UnlockKeyRejected);
+        if self.key_rejected {
+            eprintln!(
+                "Unlock key check read {:#04x}, not {:#04x}",
+                check, KEY_ACCEPTED
+            );
+        } else {
+            eprintln!("Unlock key accepted");
         }
-        eprintln!("Unlock key accepted (id reads back {:#06x})", id);
         Ok(())
     }
 
@@ -621,10 +678,10 @@ impl SinodudeSerialProgrammer {
         self.ping()?;
         self.check_version()?;
         self.connect()?;
-        self.send_unlock_key_if_present()?;
+        self.send_unlock_key_if_present(false)?;
         self.get_id()?;
         self.set_config()?;
-        self.send_unlock_key_if_present()?;
+        self.send_unlock_key_if_present(true)?;
         self.get_part_number()?;
         self.get_code_options()?;
         Ok(())
@@ -634,10 +691,10 @@ impl SinodudeSerialProgrammer {
         self.ping()?;
         self.check_version()?;
         self.connect()?;
-        self.send_unlock_key_if_present()?;
+        self.send_unlock_key_if_present(false)?;
         self.get_id()?;
         self.set_config()?;
-        self.send_unlock_key_if_present()?;
+        self.send_unlock_key_if_present(true)?;
         self.get_part_number()?;
         self.get_code_options()?;
         Ok(())
@@ -647,10 +704,10 @@ impl SinodudeSerialProgrammer {
         self.ping()?;
         self.check_version()?;
         self.connect()?;
-        self.send_unlock_key_if_present()?;
+        self.send_unlock_key_if_present(false)?;
         self.get_id()?;
         self.set_config()?;
-        self.send_unlock_key_if_present()?;
+        self.send_unlock_key_if_present(true)?;
         self.get_part_number()?;
         if let Err(e) = self.get_code_options() {
             debug!("erase_init: code-option read failed ({e:?}); using default erase mode");
@@ -862,14 +919,13 @@ impl SinodudeSerialProgrammer {
         let protected = self
             .stored_security
             .as_deref()
-            .is_some_and(|s| s.iter().any(|&b| b != 0));
-
-        if self.non_default_option_bits && self.chip_type.chip_type == 7 {
-            return vec![5, 1];
-        }
+            .is_some_and(|s| s.iter().any(|&b| b != 0))
+            || self.identity_hidden;
 
         if protected {
             vec![2, 1]
+        } else if self.non_default_option_bits && self.chip_type.chip_type == 7 {
+            vec![5, 1]
         } else {
             vec![1, 2]
         }
@@ -938,6 +994,14 @@ impl SinodudeSerialProgrammer {
     }
 
     pub fn mass_erase(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
+        let result = self.mass_erase_any_mode();
+        if self.identity_hidden && result.is_err() {
+            return Err(SinodudeSerialProgrammerError::PasswordLocked);
+        }
+        result
+    }
+
+    fn mass_erase_any_mode(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
         let modes = self.full_erase_modes();
         let start = Instant::now();
 
@@ -979,6 +1043,7 @@ impl SinodudeSerialProgrammer {
                 );
                 let zeros = vec![0u8; security_length];
                 self.write_custom_region(security.address, &zeros)?;
+                self.stored_security = Some(zeros);
             }
         }
 
@@ -1297,7 +1362,12 @@ impl SinodudeSerialProgrammer {
         }
 
         {
-            if let Some(data) = security {
+            let stored = if use_stored_defaults {
+                self.stored_security.as_deref()
+            } else {
+                None
+            };
+            if let Some(data) = security.or(stored) {
                 let field = &self.chip_type.security;
                 let offset = (field.address - customer_id_addr) as usize;
                 let len = data.len().min(REGION_SIZE - offset);
