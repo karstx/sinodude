@@ -578,6 +578,56 @@ impl SecurityRecordFormat {
     }
 }
 
+/// Code runs from 0 to `code_end`, the data EEPROM hole from there to `boot_start`, and the boot
+/// (ISP) area from there to `flash_size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashLayout {
+    pub code_end: usize,
+    pub boot_start: usize,
+    pub flash_size: usize,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum FlashLayoutError {
+    #[error("The image has data at {addr:#x}, but flash from {start:#x} to {end:#x} is reserved for the data EEPROM by the code options")]
+    EepromHole {
+        addr: usize,
+        start: usize,
+        end: usize,
+    },
+    #[error("The image has data at {addr:#x}, in the boot (ISP) area that the code options reserve from {start:#x}; it cannot be written over ICP")]
+    BootArea { addr: usize, start: usize },
+}
+
+impl FlashLayout {
+    /// How much of `image` to program, or the first byte of it that has nowhere to go. Blank
+    /// (0x00 or 0xff) data over a reserved area is left out.
+    pub fn writable_len(&self, image: &[u8]) -> Result<usize, FlashLayoutError> {
+        let len = image.len().min(self.flash_size);
+        let data_at = |range: std::ops::Range<usize>| {
+            let range = range.start.min(len)..range.end.min(len);
+            image[range.clone()]
+                .iter()
+                .position(|&b| b != 0x00 && b != 0xff)
+                .map(|offset| range.start + offset)
+        };
+        if let Some(addr) = data_at(self.code_end..self.boot_start) {
+            return Err(FlashLayoutError::EepromHole {
+                addr,
+                start: self.code_end,
+                end: self.boot_start,
+            });
+        }
+        if let Some(addr) = data_at(self.boot_start..self.flash_size) {
+            return Err(FlashLayoutError::BootArea {
+                addr,
+                start: self.boot_start,
+            });
+        }
+        Ok(self.code_end.min(len))
+    }
+}
+
 impl Part {
     /// Returns true if options are stored in flash memory.
     /// custom_block values 2, 3, 4 are NOT in flash; all others ARE in flash.
@@ -591,6 +641,43 @@ impl Part {
             Region::Flash
         } else {
             Region::Custom
+        }
+    }
+
+    /// The boot (ISP) and data EEPROM sizes a ChipType 7 part takes from option byte 7, in bytes.
+    pub fn option_area_sizes(&self, options: &[u8]) -> Option<(usize, usize)> {
+        if self.chip_type != 7 || self.jtag_id == 0x3213 || options.len() < 8 {
+            return None;
+        }
+        let size = |nibble: u8, unit: usize| match nibble {
+            0..=8 => usize::from(8 - nibble) * unit,
+            _ => 0,
+        };
+        Some((size(options[7] >> 4, 0x400), size(options[7] & 0x0f, 0x200)))
+    }
+
+    /// Where code can go in flash. ChipType 7 parts take a boot (ISP) area off the top of the flash
+    /// address space and a data EEPROM hole below it, both sized by option byte 7.
+    pub fn flash_layout(&self, options: &[u8]) -> FlashLayout {
+        let all = FlashLayout {
+            code_end: self.flash_size,
+            boot_start: self.flash_size,
+            flash_size: self.flash_size,
+        };
+        let Some((isp, eeprom)) = self.option_area_sizes(options) else {
+            return all;
+        };
+        let cap: usize = if self.flash_size > 0x10000 {
+            0x20000
+        } else if self.flash_size > 0x8000 {
+            0x10000
+        } else {
+            0x8000
+        };
+        FlashLayout {
+            code_end: self.flash_size.min(cap.saturating_sub(eeprom + isp)),
+            boot_start: self.flash_size.min(cap.saturating_sub(isp)),
+            ..all
         }
     }
 
@@ -1155,6 +1242,60 @@ mod protection_tests {
         let (r, w) = part.decode_protection_record(&record);
         assert_eq!(r, all);
         assert_eq!(w, all);
+    }
+
+    #[test]
+    fn flash_layout_follows_option_byte_7() {
+        let part = PARTS.get("sh79f6442").unwrap();
+        let layout = |byte7: u8| part.flash_layout(&[0, 0, 0, 0, 0, 0, 0, byte7]);
+        assert_eq!(
+            (layout(0x88).code_end, layout(0x88).boot_start),
+            (0x10000, 0x10000)
+        );
+        assert_eq!(
+            (layout(0x80).code_end, layout(0x80).boot_start),
+            (0xf000, 0x10000)
+        );
+        assert_eq!(
+            (layout(0x38).code_end, layout(0x38).boot_start),
+            (0xec00, 0xec00)
+        );
+        assert_eq!(
+            (layout(0x70).code_end, layout(0x70).boot_start),
+            (0xec00, 0xfc00)
+        );
+        assert_eq!(part.flash_layout(&[0; 4]).code_end, 0x10000);
+        let other = PARTS.get("sh79f6488").unwrap();
+        assert_eq!(other.flash_layout(&[0; 8]).code_end, other.flash_size);
+    }
+
+    #[test]
+    fn reserved_flash_takes_only_blank_data() {
+        let part = PARTS.get("sh79f6442").unwrap();
+        let layout = part.flash_layout(&[0, 0, 0, 0, 0, 0, 0, 0x70]);
+        let mut image = vec![0u8; 0x10000];
+        image[0x100] = 1;
+        assert_eq!(layout.writable_len(&image), Ok(0xec00));
+        assert_eq!(layout.writable_len(&image[..0x200]), Ok(0x200));
+        image[0xfd00] = 1;
+        assert_eq!(
+            layout.writable_len(&image),
+            Err(FlashLayoutError::BootArea {
+                addr: 0xfd00,
+                start: 0xfc00
+            })
+        );
+        image[0xf000] = 1;
+        assert_eq!(
+            layout.writable_len(&image),
+            Err(FlashLayoutError::EepromHole {
+                addr: 0xf000,
+                start: 0xec00,
+                end: 0xfc00
+            })
+        );
+        let open = part.flash_layout(&[0, 0, 0, 0, 0, 0, 0, 0x88]);
+        assert_eq!(open.writable_len(&image), Ok(0x10000));
     }
 
     #[test]

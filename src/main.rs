@@ -317,7 +317,7 @@ fn cli() -> Command {
                         .required(false),
                 )
                 .arg(
-                    arg!(--password <PASSWORD> "Set a password (6 bytes hex). On most parts every operation, mass erase included, then needs --key with the password, and a lost password cannot be recovered")
+                    arg!(--password <PASSWORD> "Set a password (6 bytes hex), on parts that have one. On most of them every operation, mass erase included, then needs --key with the password, and a lost password cannot be recovered")
                         .required(false),
                 ),
         )
@@ -663,6 +663,36 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
             });
             programmer.write_init()?;
 
+            // Checked before anything is erased, against the options this write leaves in place.
+            let stored_options = programmer.stored_code_options().unwrap_or_default();
+            let mut options = stored_options.clone();
+            if let Some(given) = &customer_option {
+                if options.len() < given.len() {
+                    options.resize(given.len(), 0);
+                }
+                options[..given.len()].copy_from_slice(given);
+            }
+            let boot_size = |o: &[u8]| part.option_area_sizes(o).map_or(0, |(isp, _)| isp);
+            if boot_size(&options) != 0 && boot_size(&options) != boot_size(&stored_options) {
+                return Err(format!(
+                    "these code options reserve a {} byte boot (ISP) area on {}, which cannot be written over ICP",
+                    boot_size(&options),
+                    part_name
+                )
+                .into());
+            }
+            let flash_range = match &firmware {
+                Some(firmware) => {
+                    let start = start_addr.unwrap_or(0).min(firmware.len());
+                    let end = end_addr.unwrap_or(firmware.len()).min(firmware.len());
+                    let mut image = firmware.clone();
+                    image[..start].fill(0);
+                    image[end..].fill(0);
+                    start..part.flash_layout(&options).writable_len(&image)?.min(end)
+                }
+                None => 0..0,
+            };
+
             // Flash goes first: its mass erase may take the EEPROM with it.
             if let Some(firmware) = &firmware {
                 // Use sector-based erase for partial writes, mass erase for full writes
@@ -700,20 +730,10 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                 }
 
-                // Use range write for partial writes, full write otherwise
-                match (start_addr, end_addr) {
-                    (Some(start), Some(end)) => {
-                        programmer.write_flash_range(firmware, start, end)?;
-                    }
-                    (Some(start), None) => {
-                        programmer.write_flash_range(firmware, start, firmware.len())?;
-                    }
-                    (None, Some(end)) => {
-                        programmer.write_flash_range(firmware, 0, end)?;
-                    }
-                    (None, None) => {
-                        programmer.write_flash(firmware)?;
-                    }
+                if flash_range == (0..part.flash_size.min(firmware.len())) {
+                    programmer.write_flash(firmware)?;
+                } else if !flash_range.is_empty() {
+                    programmer.write_flash_range(firmware, flash_range.start, flash_range.end)?;
                 }
             }
 
@@ -751,6 +771,9 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     ),
                     None => None,
                 };
+            if new_password.is_some() && part.security_level < 2 {
+                return Err(format!("{} has no customer password", part_name).into());
+            }
             let applying = read_spec.is_some() || write_spec.is_some() || new_password.is_some();
             programmer.set_project(Project {
                 security: applying,

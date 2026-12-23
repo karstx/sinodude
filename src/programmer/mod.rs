@@ -43,6 +43,8 @@ pub trait Programmer {
     fn set_ignore_part_number(&mut self, ignore: bool);
     fn set_allow_locked(&mut self, allow: bool);
     fn set_project(&mut self, project: Project);
+    /// The code options read from the target during init, all option bytes.
+    fn stored_code_options(&self) -> Option<Vec<u8>>;
     fn read_init(&mut self) -> ProgResult<()>;
     fn write_init(&mut self) -> ProgResult<()>;
     fn erase_init(&mut self) -> ProgResult<()>;
@@ -90,6 +92,9 @@ macro_rules! impl_programmer {
             }
             fn set_project(&mut self, project: Project) {
                 <$t>::set_project(self, project)
+            }
+            fn stored_code_options(&self) -> Option<Vec<u8>> {
+                <$t>::stored_code_options(self)
             }
             fn read_init(&mut self) -> ProgResult<()> {
                 Ok(<$t>::read_init(self)?)

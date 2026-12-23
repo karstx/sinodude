@@ -138,6 +138,15 @@ impl Bench {
         self.run("write", &args)
     }
 
+    fn must_write(&self, data: &[u8], extra: &[&str]) -> Result<Output, String> {
+        let out = self.write_flash(data, extra);
+        if out.ok {
+            Ok(out)
+        } else {
+            Err(format!("write failed:\n{}", tail(&out.text, 12)))
+        }
+    }
+
     fn protection_supported(&self) -> bool {
         self.part.security_record_format == SecurityRecordFormat::Record19
             && !self.part.protection_exceeds_record()
@@ -237,6 +246,12 @@ fn hex_arg(v: usize) -> String {
     format!("{:#x}", v)
 }
 
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok())
+        .collect()
+}
+
 fn detect(bench: &mut Bench) -> Result<(), String> {
     if let Ok(name) = env::var("SINODUDE_TEST_PART") {
         let (key, part) = PARTS
@@ -292,10 +307,17 @@ fn detect(bench: &mut Bench) -> Result<(), String> {
 struct Suite<'a> {
     bench: &'a Bench,
     blank: u8,
+    code_size: usize,
     failures: Vec<String>,
 }
 
 impl<'a> Suite<'a> {
+    fn image(&self, seed: u64) -> Vec<u8> {
+        let mut data = pattern(self.code_size, seed);
+        data.resize(self.bench.part.flash_size, self.blank);
+        data
+    }
+
     fn check(&mut self, name: &str, f: impl FnOnce(&Bench, u8) -> Result<(), String>) {
         let start = Instant::now();
         let result = f(self.bench, self.blank);
@@ -324,11 +346,16 @@ impl Drop for Restore<'_> {
     fn drop(&mut self) {
         match self.bench.restore(&self.backup) {
             Ok(()) => println!("chip restored from backup"),
-            Err(e) => println!(
-                "RESTORE FAILED: {}\nthe original image is in {}",
-                e,
-                self.bench.path("backup-flash.hex").display()
-            ),
+            Err(e) => {
+                println!(
+                    "RESTORE FAILED: {}\nthe original image is in {}",
+                    e,
+                    self.bench.path("backup-flash.hex").display()
+                );
+                if !std::thread::panicking() {
+                    panic!("the chip was not restored: {}", e);
+                }
+            }
         }
     }
 }
@@ -425,12 +452,26 @@ fn hardware() {
         blank
     );
 
+    let options = backup
+        .code_options
+        .as_deref()
+        .map(hex_bytes)
+        .unwrap_or_default();
+    let code_size = part.flash_layout(&options).code_end;
+    if code_size < part.flash_size {
+        println!(
+            "      flash from {:#x} up is reserved for the data EEPROM; test images leave it blank",
+            code_size
+        );
+    }
     let mut suite = Suite {
         bench: &bench,
         blank,
+        code_size,
         failures: vec![],
     };
     core_checks(&mut suite);
+    layout_checks(&mut suite);
     if part.eeprom_size > 0 {
         eeprom_checks(&mut suite);
     }
@@ -450,10 +491,10 @@ fn hardware() {
 }
 
 fn core_checks(s: &mut Suite) {
-    let size = s.bench.part.flash_size;
+    let size = s.code_size;
     let sector = s.bench.part.sector_size;
-    let a = pattern(size, 0x5eed_0001);
-    let b = pattern(size, 0x5eed_0002);
+    let a = s.image(0x5eed_0001);
+    let b = s.image(0x5eed_0002);
 
     s.check("full write and read back", |bench, _| {
         bench.must_write(&a, &[])?;
@@ -635,9 +676,7 @@ fn core_checks(s: &mut Suite) {
 }
 
 fn flip_safe_option(part: &Part, current: &str) -> Option<String> {
-    let mut bytes: Vec<u8> = (0..current.len() / 2)
-        .map(|i| u8::from_str_radix(&current[2 * i..2 * i + 2], 16).ok())
-        .collect::<Option<_>>()?;
+    let mut bytes = hex_bytes(current);
     let options = (part.options)();
     let (_, info) = options
         .iter()
@@ -651,9 +690,70 @@ fn flip_safe_option(part: &Part, current: &str) -> Option<String> {
     Some(parts::hex_string(&bytes))
 }
 
+fn layout_checks(s: &mut Suite) {
+    let part = s.bench.part;
+    let size = part.flash_size;
+    let a = s.image(0x5eed_0007);
+    let full = pattern(size, 0x5eed_0008);
+
+    if s.code_size < size {
+        s.check(
+            "data in the EEPROM area of flash is refused before the erase",
+            |bench, _| {
+                bench.must_write(&a, &[])?;
+                let out = bench.write_flash(&full, &[]);
+                expect(
+                    !out.ok && out.text.contains("reserved for the data EEPROM"),
+                    "an image with data in the EEPROM area was accepted",
+                )?;
+                expect(
+                    bench.read(&[])?.flash == a,
+                    "the refused write changed flash",
+                )
+            },
+        );
+    }
+
+    let Some(current) = s
+        .bench
+        .read(&[])
+        .ok()
+        .and_then(|snapshot| snapshot.code_options)
+    else {
+        return;
+    };
+    let mut options = hex_bytes(&current);
+    if options.len() < 8 {
+        return;
+    }
+    options[7] = (options[7] & 0x0f) | 0x70;
+    if part.flash_layout(&options).boot_start == size {
+        return;
+    }
+    let with_boot = parts::hex_string(&options);
+
+    s.check(
+        "code options that reserve a boot area are refused",
+        |bench, _| {
+            bench.must_write(&a, &[])?;
+            let out = bench.write_flash(&a, &["--customer_option", &with_boot]);
+            expect(
+                !out.ok && out.text.contains("boot (ISP) area"),
+                "options reserving a boot area were accepted",
+            )?;
+            let got = bench.read(&[])?;
+            expect(got.flash == a, "the refused write changed flash")?;
+            expect(
+                got.code_options.as_deref() == Some(current.as_str()),
+                "the refused write changed the code options",
+            )
+        },
+    );
+}
+
 fn eeprom_checks(s: &mut Suite) {
     let size = s.bench.part.eeprom_size;
-    let flash = pattern(s.bench.part.flash_size, 0x5eed_0003);
+    let flash = s.image(0x5eed_0003);
     let data = pattern(size, 0x5eed_0004);
 
     s.check("EEPROM write and read back", |bench, _| {
@@ -679,15 +779,15 @@ fn eeprom_checks(s: &mut Suite) {
 
 fn protection_checks(s: &mut Suite) {
     let part = s.bench.part;
-    let size = part.flash_size;
+    let size = s.code_size;
     let group_size = part.protect_group_size();
-    let groups = part.protect_group_count();
+    let groups = part.protect_group_count().min(size.div_ceil(group_size));
     let g = 1.min(groups - 1);
     let other = groups - 1;
     let protected = g * group_size..((g + 1) * group_size).min(size);
     let unprotected = other * group_size..((other + 1) * group_size).min(size);
-    let a = pattern(size, 0x5eed_0005);
-    let b = pattern(size, 0x5eed_0006);
+    let a = s.image(0x5eed_0005);
+    let b = s.image(0x5eed_0006);
     let sector = part.sector_size;
 
     let unlocked_with = |bench: &Bench, blank: u8, extra: &[&str]| -> Result<(), String> {
@@ -799,6 +899,20 @@ fn protection_checks(s: &mut Suite) {
         },
     );
 
+    if s.bench.part.security_level < 2 {
+        s.check(
+            "a part without a password refuses --password",
+            |bench, _| {
+                let out = bench.run("security", &["--password", PASSWORD]);
+                expect(
+                    !out.ok && out.text.contains("has no customer password"),
+                    "--password was accepted",
+                )
+            },
+        );
+        return;
+    }
+
     s.check(
         "a password locks the part until the right key",
         |bench, blank| {
@@ -846,15 +960,4 @@ fn protection_checks(s: &mut Suite) {
             unlocked_with(bench, blank, &["--key", PASSWORD])
         },
     );
-}
-
-impl Bench {
-    fn must_write(&self, data: &[u8], extra: &[&str]) -> Result<Output, String> {
-        let out = self.write_flash(data, extra);
-        if out.ok {
-            Ok(out)
-        } else {
-            Err(format!("write failed:\n{}", tail(&out.text, 12)))
-        }
-    }
 }

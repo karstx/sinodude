@@ -889,27 +889,13 @@ impl ChipView {
             custom_block: part.custom_block,
             customer_id: part.customer_id.address,
         };
-        if wc & 0x10_0000 != 0 {
-            let size = |nibble: u8, unit: u32| match nibble {
-                0..=8 => u32::from(8 - nibble) * unit,
-                _ => 0,
-            };
-            let isp = size(options[7] >> 4, 0x400);
-            let e2 = size(options[7] & 0x0f, 0x200);
-            let f0 = part.flash_size as u32;
-            let cap: u32 = if f0 > 0x10000 {
-                0x20000
-            } else if f0 > 0x8000 {
-                0x10000
-            } else {
-                0x8000
-            };
-            let c = f0.min(cap.saturating_sub(e2 + isp));
+        if let Some((isp, e2)) = part.option_area_sizes(options) {
+            let c = part.flash_layout(options).code_end as u32;
             return ChipView {
                 code_size: c,
                 code_len: c,
-                eeprom_size: e2,
-                isp_size: isp,
+                eeprom_size: e2 as u32,
+                isp_size: isp as u32,
                 ..view
             };
         }
@@ -1576,21 +1562,26 @@ impl SinoLinkProgrammer {
         if let Some(v) = field(self.part.serial_number.address, 4) {
             eprintln!("Serial Number: {}", hex_string(v));
         }
-        let count = self.part.option_byte_count;
-        if let Some(low) = field(self.part.customer_option.address, count.min(4)) {
-            let mut options = low.to_vec();
-            if count > 4 {
-                // Option word 1 sits at the customer block + 0x100.
-                match self
-                    .link
-                    .read(base + 0x100, self.customer_region(), (count - 4) as u16)
-                {
-                    Ok(high) => options.extend_from_slice(&high),
-                    Err(_) => return,
-                }
-            }
+        if let Some(options) = self.stored_code_options() {
             eprintln!("Code Options: {}", hex_string(&options));
         }
+    }
+
+    pub fn stored_code_options(&self) -> Option<Vec<u8>> {
+        let custom = self.stored_custom.as_ref()?;
+        let base = self.part.customer_id.address;
+        let count = self.part.option_byte_count;
+        let off = (self.part.customer_option.address - base) as usize;
+        let mut options = custom.get(off..off + count.min(4))?.to_vec();
+        if count > 4 {
+            // Option word 1 sits at the customer block + 0x100.
+            let high = self
+                .link
+                .read(base + 0x100, self.customer_region(), (count - 4) as u16)
+                .ok()?;
+            options.extend_from_slice(&high);
+        }
+        Some(options)
     }
 
     /// Family 1 keeps its customer block in code space.

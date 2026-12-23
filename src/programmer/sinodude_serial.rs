@@ -231,6 +231,10 @@ impl SinodudeSerialProgrammer {
     /// The serial programmer keeps no state on the programmer side, so it needs no project.
     pub fn set_project(&mut self, _project: super::Project) {}
 
+    pub fn stored_code_options(&self) -> Option<Vec<u8>> {
+        self.stored_customer_option.clone()
+    }
+
     fn check_cancelled(&self) -> Result<(), SinodudeSerialProgrammerError> {
         if self.cancelled.load(Ordering::SeqCst) {
             Err(SinodudeSerialProgrammerError::Cancelled)
