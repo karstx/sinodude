@@ -7,6 +7,7 @@ pub use sinolink::*;
 pub struct Protection {
     pub read: Vec<bool>,
     pub write: Vec<bool>,
+    pub flags: u8,
     pub record: Vec<u8>,
 }
 
@@ -31,6 +32,8 @@ pub struct Project {
     pub read_protect: Vec<bool>,
     pub write_protect: Vec<bool>,
     pub new_password: Option<[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
+    /// Byte 0x10 of the protection record.
+    pub protection_flags: u8,
 }
 
 /// Backends surface their own error types as `Box<dyn Error>` so the CLI drives any of them
@@ -67,11 +70,17 @@ pub trait Programmer {
     ) -> ProgResult<()>;
     fn write_flash(&mut self, firmware: &[u8]) -> ProgResult<()>;
     fn write_flash_range(&mut self, firmware: &[u8], start: usize, end: usize) -> ProgResult<()>;
+    /// Unlock, write and read back the boot ROM. It only opens in the session of a whole-chip
+    /// erase mode 2, which is also the erase that clears it.
+    /// With `lock`, the boot ROM then refuses writes until the next such erase.
+    fn write_boot_rom(&mut self, addr: u32, data: &[u8], lock: bool) -> ProgResult<()>;
+    fn read_boot_rom_lock(&mut self) -> ProgResult<u8>;
     fn read_protection(&mut self) -> ProgResult<Protection>;
     fn apply_protection(
         &mut self,
         read: &[bool],
         write: &[bool],
+        flags: u8,
         new_password: Option<&[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
     ) -> ProgResult<()>;
     fn finish(&mut self) -> ProgResult<()>;
@@ -156,6 +165,12 @@ macro_rules! impl_programmer {
             ) -> ProgResult<()> {
                 Ok(<$t>::write_flash_range(self, firmware, start, end)?)
             }
+            fn write_boot_rom(&mut self, addr: u32, data: &[u8], lock: bool) -> ProgResult<()> {
+                Ok(<$t>::write_boot_rom(self, addr, data, lock)?)
+            }
+            fn read_boot_rom_lock(&mut self) -> ProgResult<u8> {
+                Ok(<$t>::read_boot_rom_lock(self)?)
+            }
             fn read_protection(&mut self) -> ProgResult<Protection> {
                 Ok(<$t>::read_protection(self)?)
             }
@@ -163,9 +178,16 @@ macro_rules! impl_programmer {
                 &mut self,
                 read: &[bool],
                 write: &[bool],
+                flags: u8,
                 new_password: Option<&[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
             ) -> ProgResult<()> {
-                Ok(<$t>::apply_protection(self, read, write, new_password)?)
+                Ok(<$t>::apply_protection(
+                    self,
+                    read,
+                    write,
+                    flags,
+                    new_password,
+                )?)
             }
             fn finish(&mut self) -> ProgResult<()> {
                 Ok(<$t>::finish(self)?)

@@ -472,6 +472,7 @@ fn hardware() {
     };
     core_checks(&mut suite);
     layout_checks(&mut suite);
+    boot_rom_checks(&mut suite);
     if part.eeprom_size > 0 {
         eeprom_checks(&mut suite);
     }
@@ -751,6 +752,93 @@ fn layout_checks(s: &mut Suite) {
     );
 }
 
+fn boot_rom_checks(s: &mut Suite) {
+    let part = s.bench.part;
+    let a = s.image(0x5eed_000c);
+
+    let Some(boot) = part.boot_rom() else {
+        s.check(
+            "--boot_rom is refused on a part without a boot ROM",
+            |bench, _| {
+                bench.must_write(&a, &[])?;
+                let boot_file = bench.hex_file("boot-rom.hex", &[0]);
+                let out = bench.write_flash(&a, &["--boot_rom", &boot_file]);
+                expect(
+                    !out.ok && out.text.contains("has no boot ROM"),
+                    "--boot_rom was accepted",
+                )?;
+                expect(
+                    bench.read(&[])?.flash == a,
+                    "the refused write changed flash",
+                )
+            },
+        );
+        return;
+    };
+    let boot = boot.start as usize..boot.end as usize;
+    if boot.end > part.flash_size {
+        return;
+    }
+    let full = pattern(part.flash_size, 0x5eed_000d);
+    let mut boot_image = vec![0; boot.start];
+    boot_image.extend(pattern(boot.len(), 0x5eed_000e));
+    let boot_file = s.bench.hex_file("boot-rom.hex", &boot_image);
+
+    s.check(
+        "--boot_rom writes the boot ROM and the whole code flash",
+        |bench, _| {
+            let out = bench.write_flash(&full, &["--boot_rom", &boot_file]);
+            expect(out.ok, &format!("write failed:\n{}", tail(&out.text, 12)))?;
+            expect(
+                out.text.contains("boot ROM"),
+                "the write did not report a boot ROM write",
+            )?;
+            expect(
+                bench.read(&[])?.flash == full,
+                "read back differs from the written image",
+            )?;
+            expect(
+                bench
+                    .must("security", &[])?
+                    .text
+                    .contains("Boot ROM: unlocked"),
+                "the boot ROM is not reported unlocked",
+            )
+        },
+    );
+
+    s.check(
+        "--boot_rom_lock locks the boot ROM and a later --boot_rom write replaces it",
+        |bench, _| {
+            let out = bench.write_flash(&full, &["--boot_rom", &boot_file, "--boot_rom_lock"]);
+            expect(out.ok, &format!("write failed:\n{}", tail(&out.text, 12)))?;
+            expect(
+                bench
+                    .must("security", &[])?
+                    .text
+                    .contains("Boot ROM: locked"),
+                "the boot ROM is not reported locked",
+            )?;
+            bench.must_write(&full, &[])?;
+            expect(
+                bench
+                    .must("security", &[])?
+                    .text
+                    .contains("Boot ROM: locked"),
+                "a plain write changed the boot ROM lock",
+            )?;
+            bench.must_write(&full, &["--boot_rom", &boot_file])?;
+            expect(
+                bench
+                    .must("security", &[])?
+                    .text
+                    .contains("Boot ROM: unlocked"),
+                "the boot ROM is still locked after a new --boot_rom write",
+            )
+        },
+    );
+}
+
 fn eeprom_checks(s: &mut Suite) {
     let size = s.bench.part.eeprom_size;
     let flash = s.image(0x5eed_0003);
@@ -806,6 +894,22 @@ fn protection_checks(s: &mut Suite) {
     };
     let unlocked = |bench: &Bench, blank: u8| unlocked_with(bench, blank, &[]);
 
+    if part.boot_rom().is_some() && s.bench.programmer == "sinodude-serial" {
+        s.check(
+            "clearing protection does not use the erase that clears the boot ROM",
+            |bench, blank| {
+                bench.must_write(&a, &[])?;
+                bench.must(
+                    "security",
+                    &["--read_protect", "all", "--write_protect", "all"],
+                )?;
+                let out = bench.must("erase", &[])?;
+                expect(!out.text.contains("mode 2"), "the mass erase used mode 2")?;
+                unlocked(bench, blank)
+            },
+        );
+    }
+
     s.check(
         &format!("read protection on group {}", g),
         |bench, blank| {
@@ -828,7 +932,15 @@ fn protection_checks(s: &mut Suite) {
         &format!("write protection on group {}", g),
         |bench, blank| {
             bench.must_write(&a, &[])?;
-            bench.must("security", &["--write_protect", &g.to_string()])?;
+            bench.must(
+                "security",
+                &[
+                    "--write_protect",
+                    &g.to_string(),
+                    "--ultra_security",
+                    "--ssp_inhibit",
+                ],
+            )?;
             let report = bench.run("security", &[]);
             let listed =
                 report.text.contains(&format!("group {} ", g)) && report.text.contains("write");
@@ -861,6 +973,39 @@ fn protection_checks(s: &mut Suite) {
             unlocked(bench, blank)
         },
     );
+
+    for (flag, shown) in [
+        ("--ssp_inhibit", ["SSP inhibit: on", "Ultra security: off"]),
+        (
+            "--ultra_security",
+            ["Ultra security: on", "SSP inhibit: off"],
+        ),
+    ] {
+        s.check(
+            &format!("{} is set alone and cleared by a mass erase", flag),
+            |bench, blank| {
+                bench.must_write(&a, &[])?;
+                bench.must("security", &[flag])?;
+                let report = bench.run("security", &[]);
+                let listed = report.ok
+                    && shown.iter().all(|line| report.text.contains(line))
+                    && report.text.contains("(unprotected)");
+                let hidden = !report.ok && report.text.contains("hides its identity");
+                let result = expect(
+                    listed || hidden,
+                    "security neither shows the flag alone nor reports a hidden identity",
+                );
+                unlocked(bench, blank)?;
+                result?;
+                let report = bench.must("security", &[])?;
+                expect(
+                    report.text.contains("Ultra security: off")
+                        && report.text.contains("SSP inhibit: off"),
+                    "the flag survived a mass erase",
+                )
+            },
+        );
+    }
 
     s.check(
         "partial write outside a read-protected group",

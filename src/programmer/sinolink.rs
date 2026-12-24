@@ -7,7 +7,9 @@
 use super::{Project, Protection};
 use crate::parts::{
     find_parts_by_part_number, hex_string, Part, Region, SecurityRecordFormat, Voltage,
-    PROTECTION_PASSWORD_LEN, PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
+    BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET, PROTECTION_FLAG_SSP_INHIBIT,
+    PROTECTION_FLAG_ULTRA_SECURITY, PROTECTION_PASSWORD_LEN, PROTECTION_PASSWORD_OFFSET,
+    PROTECTION_RECORD_LEN,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use log::debug;
@@ -278,6 +280,8 @@ pub enum SinoLinkError {
         code: u8,
         reason: &'static str,
     },
+    #[error("the boot ROM does not read back as written at {0:#x}")]
+    BootRomMismatch(u32),
     #[error("write at {addr:#x} failed: {reason} (status {code:#04x})")]
     WriteFailed {
         addr: u32,
@@ -1311,9 +1315,8 @@ pub fn build_block(
         set(4 * k + 3, inhibit);
     }
     b[PROTECT_BYTES] = units.div_ceil(2) as u8;
-    let any_inhibit = project.write_protect.iter().any(|&w| w);
-    b[ULTRA_SECURITY] = u8::from(any_inhibit);
-    b[SSP_INHIBIT] = u8::from(any_inhibit);
+    b[ULTRA_SECURITY] = u8::from(project.protection_flags & PROTECTION_FLAG_ULTRA_SECURITY != 0);
+    b[SSP_INHIBIT] = u8::from(project.protection_flags & PROTECTION_FLAG_SSP_INHIBIT != 0);
     b[FREQUENCY_DIVISION] = part.frequency_division;
 
     // The CRC-32 range ends at the 64-byte line after the last non-zero code byte past byte 0.
@@ -1563,12 +1566,13 @@ impl SinoLinkProgrammer {
                 let groups = self.part.protect_group_count();
                 let r = read.iter().filter(|&&b| b).count();
                 let w = write.iter().filter(|&&b| b).count();
-                if r == 0 && w == 0 {
+                let flags = v.get(PROTECTION_FLAG_OFFSET).copied().unwrap_or(0);
+                if r == 0 && w == 0 && flags == 0 {
                     eprintln!("Security: unprotected ({} groups)", groups);
                 } else {
                     eprintln!(
-                        "Security: {}/{} group(s) read-protected, {}/{} write-protected (sinodude security to list them)",
-                        r, groups, w, groups
+                        "Security: {}/{} group(s) read-protected, {}/{} write-protected, flags {:02x} (sinodude security to list them)",
+                        r, groups, w, groups, flags
                     );
                 }
             }
@@ -1877,6 +1881,44 @@ impl SinoLinkProgrammer {
         Ok(())
     }
 
+    // No re-link here: the boot ROM stays open only for as long as the erase session lasts.
+    pub fn write_boot_rom(&mut self, addr: u32, data: &[u8], lock: bool) -> Result<()> {
+        eprintln!(
+            "Writing {} bytes to the boot ROM at {:#x}",
+            data.len(),
+            addr
+        );
+        self.link
+            .write(self.part.boot_rom_lock_addr(), Region::Custom, &[0])?;
+        for (i, chunk) in data.chunks(0x100).enumerate() {
+            self.check_cancelled()?;
+            let at = addr + (i * 0x100) as u32;
+            self.link.write(at, Region::Custom, chunk)?;
+            if self.link.read(at, Region::Custom, chunk.len() as u16)? != chunk {
+                return Err(SinoLinkError::BootRomMismatch(at));
+            }
+        }
+        if lock {
+            eprintln!("Locking the boot ROM");
+            let at = self.part.boot_rom_lock_addr();
+            self.link.write(at, Region::Custom, &[BOOT_ROM_LOCKED])?;
+            if self.link.read(at, Region::Custom, 1)? != [BOOT_ROM_LOCKED] {
+                return Err(SinoLinkError::BootRomMismatch(at));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_boot_rom_lock(&mut self) -> Result<u8> {
+        let lock = self.read_region(
+            Region::Custom,
+            self.part.boot_rom_lock_addr(),
+            1,
+            "boot ROM lock",
+        )?;
+        Ok(lock[0])
+    }
+
     pub fn write_flash_range(&mut self, firmware: &[u8], start: usize, end: usize) -> Result<()> {
         let limit = self.part.flash_size.min(firmware.len());
         let start = start.min(limit);
@@ -1975,6 +2017,7 @@ impl SinoLinkProgrammer {
         Ok(Protection {
             read,
             write,
+            flags: raw.get(PROTECTION_FLAG_OFFSET).copied().unwrap_or(0),
             record: raw,
         })
     }
@@ -1984,6 +2027,7 @@ impl SinoLinkProgrammer {
         &mut self,
         read_protect: &[bool],
         write_protect: &[bool],
+        flags: u8,
         new_password: Option<&[u8; PROTECTION_PASSWORD_LEN]>,
     ) -> Result<()> {
         if self.part.security_record_format != SecurityRecordFormat::Record19 {
@@ -2014,9 +2058,9 @@ impl SinoLinkProgrammer {
         if let Some(p) = new_password {
             password = *p;
         }
-        let record = self
-            .part
-            .build_protection_record(read_protect, write_protect, &password);
+        let record =
+            self.part
+                .build_protection_record(read_protect, write_protect, flags, &password);
 
         // Erased flash reads 0x00 here and programming only sets bits, so a bit already burnt
         // cannot be cleared without a mass erase.

@@ -1,7 +1,8 @@
 use super::super::parts::{
     find_parts_by_jtag_id, find_parts_by_part_number, format_parsed_options, hex_string,
-    parse_code_options, Part, Region, SecurityRecordFormat, Voltage, PROTECTION_PASSWORD_LEN,
-    PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
+    parse_code_options, Part, Region, SecurityRecordFormat, Voltage, BOOT_ROM_LOCKED,
+    PROTECTION_FLAG_OFFSET, PROTECTION_PASSWORD_LEN, PROTECTION_PASSWORD_OFFSET,
+    PROTECTION_RECORD_LEN,
 };
 use super::Protection;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -99,6 +100,8 @@ pub enum SinodudeSerialProgrammerError {
     CustomRegionWriteFailed(u32),
     #[error("Write failed at address {0:#x}")]
     WriteFailed(u32),
+    #[error("Writing the boot ROM needs programmer firmware 4.1 or later (this one is 4.{0})")]
+    BootRomFirmware(u8),
     #[error("Verification failed at address {0:#x}")]
     VerificationFailed(u32),
     #[error("Firmware version mismatch: expected major version {expected}, got {actual}")]
@@ -162,6 +165,7 @@ pub struct SinodudeSerialProgrammer {
     stored_customer_id: Option<[u8; 4]>,
     stored_operation_number: Option<[u8; 2]>,
     stored_customer_option: Option<Vec<u8>>,
+    firmware_minor: u8,
     stored_security: Option<Vec<u8>>,
     stored_serial_number: Option<[u8; 4]>,
 }
@@ -212,6 +216,7 @@ impl SinodudeSerialProgrammer {
             stored_customer_id: None,
             stored_operation_number: None,
             stored_customer_option: None,
+            firmware_minor: 0,
             stored_security: None,
             stored_serial_number: None,
         })
@@ -319,7 +324,8 @@ impl SinodudeSerialProgrammer {
     }
 
     pub fn check_version(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
-        let (major, _minor) = self.get_version()?;
+        let (major, minor) = self.get_version()?;
+        self.firmware_minor = minor;
 
         if major != EXPECTED_VERSION_MAJOR {
             return Err(SinodudeSerialProgrammerError::VersionMismatch {
@@ -570,12 +576,16 @@ impl SinodudeSerialProgrammer {
                 let groups = self.chip_type.protect_group_count();
                 let r = read.iter().filter(|&&b| b).count();
                 let w = write.iter().filter(|&&b| b).count();
-                if r == 0 && w == 0 {
+                let flags = security_bits
+                    .get(PROTECTION_FLAG_OFFSET)
+                    .copied()
+                    .unwrap_or(0);
+                if r == 0 && w == 0 && flags == 0 {
                     eprintln!("Security: unprotected ({} groups)", groups);
                 } else {
                     eprintln!(
-                        "Security: {}/{} group(s) read-protected, {}/{} write-protected (sinodude security to list them)",
-                        r, groups, w, groups
+                        "Security: {}/{} group(s) read-protected, {}/{} write-protected, flags {:02x} (sinodude security to list them)",
+                        r, groups, w, groups, flags
                     );
                 }
             } else {
@@ -920,6 +930,11 @@ impl SinodudeSerialProgrammer {
     }
 
     fn full_erase_modes(&self) -> Vec<u8> {
+        // Mode 2 also clears the boot ROM, and mode 1 lifts protection on these parts by itself.
+        if self.chip_type.boot_rom().is_some() {
+            return vec![1];
+        }
+
         let protected = self
             .stored_security
             .as_deref()
@@ -1081,6 +1096,7 @@ impl SinodudeSerialProgrammer {
         Ok(Protection {
             read,
             write,
+            flags: raw.get(PROTECTION_FLAG_OFFSET).copied().unwrap_or(0),
             record: raw,
         })
     }
@@ -1089,6 +1105,7 @@ impl SinodudeSerialProgrammer {
         &mut self,
         read_protect: &[bool],
         write_protect: &[bool],
+        flags: u8,
         new_password: Option<&[u8; PROTECTION_PASSWORD_LEN]>,
     ) -> Result<(), SinodudeSerialProgrammerError> {
         if self.chip_type.security_record_format != SecurityRecordFormat::Record19 {
@@ -1120,9 +1137,9 @@ impl SinodudeSerialProgrammer {
             password = *p;
         }
 
-        let record = self
-            .chip_type
-            .build_protection_record(read_protect, write_protect, &password);
+        let record =
+            self.chip_type
+                .build_protection_record(read_protect, write_protect, flags, &password);
 
         for (i, (&want, &have)) in record.iter().zip(existing.iter()).enumerate() {
             if have & !want != 0 {
@@ -1495,6 +1512,39 @@ impl SinodudeSerialProgrammer {
         verify_progress.finish_with_message(format!("Verify complete in {:.2?}", elapsed));
 
         Ok(())
+    }
+
+    pub fn write_boot_rom(
+        &mut self,
+        addr: u32,
+        data: &[u8],
+        lock: bool,
+    ) -> Result<(), SinodudeSerialProgrammerError> {
+        // Older firmware crashes on the one-byte write that unlocks the boot ROM.
+        if self.firmware_minor < 1 {
+            return Err(SinodudeSerialProgrammerError::BootRomFirmware(
+                self.firmware_minor,
+            ));
+        }
+        eprintln!(
+            "Writing {} bytes to the boot ROM at {:#x}...",
+            data.len(),
+            addr
+        );
+        self.write_custom_region(self.chip_type.boot_rom_lock_addr(), &[0])?;
+        for (i, chunk) in data.chunks(0x100).enumerate() {
+            self.write_custom_region(addr + (i * 0x100) as u32, chunk)?;
+        }
+        if lock {
+            eprintln!("Locking the boot ROM...");
+            self.write_custom_region(self.chip_type.boot_rom_lock_addr(), &[BOOT_ROM_LOCKED])?;
+        }
+        Ok(())
+    }
+
+    pub fn read_boot_rom_lock(&mut self) -> Result<u8, SinodudeSerialProgrammerError> {
+        let lock = self.read_region(Region::Custom, self.chip_type.boot_rom_lock_addr(), 1)?;
+        Ok(lock[0])
     }
 
     /// Write a specific range of flash (addresses are inclusive of start, exclusive of end)

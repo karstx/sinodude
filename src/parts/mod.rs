@@ -11,6 +11,12 @@ pub const MAX_PROTECT_GROUPS: usize = 32;
 
 pub const PROTECTION_BITMAP_LEN: usize = 0x10;
 pub const PROTECTION_FLAG_OFFSET: usize = 0x10;
+/// Makes a programmer's reads of the whole code flash return garbage.
+pub const PROTECTION_FLAG_ULTRA_SECURITY: u8 = 0x03;
+/// Stops the application from programming or erasing flash by itself.
+pub const PROTECTION_FLAG_SSP_INHIBIT: u8 = 0x30;
+/// Boot ROM lock byte value that refuses boot ROM writes.
+pub const BOOT_ROM_LOCKED: u8 = 0x03;
 pub const PROTECTION_PASSWORD_OFFSET: usize = 0x11;
 pub const PROTECTION_PASSWORD_LEN: usize = 6;
 
@@ -595,7 +601,7 @@ pub enum FlashLayoutError {
         start: usize,
         end: usize,
     },
-    #[error("The image has data at {addr:#x}, in the boot (ISP) area that the code options reserve from {start:#x}; it cannot be written over ICP")]
+    #[error("The image has data at {addr:#x}, in the boot (ISP) area that the code options reserve from {start:#x}; sinodude cannot write it on this part")]
     BootArea { addr: usize, start: usize },
 }
 
@@ -642,6 +648,22 @@ impl Part {
         } else {
             Region::Custom
         }
+    }
+
+    /// Where the boot ROM of a part that has one sits in the information block. It is a memory of
+    /// its own: the code flash at the same addresses is ordinary flash.
+    pub fn boot_rom(&self) -> Option<std::ops::Range<u32>> {
+        if self.iap != 1 || self.isp_size == 0 {
+            return None;
+        }
+        let top = (self.flash_size as u32).next_multiple_of(0x10000);
+        Some(top - self.isp_size..top)
+    }
+
+    /// The information block byte that locks the boot ROM. A whole-chip erase mode 2 leaves it
+    /// locked; writing 0 in the same session opens the boot ROM for writing and reading.
+    pub fn boot_rom_lock_addr(&self) -> u32 {
+        self.customer_id.address + 0x100
     }
 
     /// The boot (ISP) and data EEPROM sizes a ChipType 7 part takes from option byte 7, in bytes.
@@ -719,6 +741,7 @@ impl Part {
         &self,
         read_protect: &[bool],
         write_protect: &[bool],
+        flags: u8,
         password: &[u8; 6],
     ) -> Vec<u8> {
         let mut record = vec![0u8; PROTECTION_RECORD_LEN];
@@ -742,8 +765,7 @@ impl Part {
             record[bit / 8] |= nibble << (bit % 8);
         }
 
-        let any_write = write_protect.iter().take(groups).any(|&b| b);
-        record[PROTECTION_FLAG_OFFSET] = if any_write { 0x33 } else { 0x00 };
+        record[PROTECTION_FLAG_OFFSET] = flags;
         record[PROTECTION_PASSWORD_OFFSET..PROTECTION_PASSWORD_OFFSET + PROTECTION_PASSWORD_LEN]
             .copy_from_slice(password);
 
@@ -1211,7 +1233,7 @@ mod protection_tests {
         }
         let write = vec![false; 16];
 
-        let record = part.build_protection_record(&read, &write, &[0u8; 6]);
+        let record = part.build_protection_record(&read, &write, 0, &[0u8; 6]);
         assert_eq!(record.len(), PROTECTION_RECORD_LEN);
         assert_eq!(
             &record[..8],
@@ -1234,7 +1256,7 @@ mod protection_tests {
         assert_eq!(part.protect_group_count(), 16);
 
         let all = vec![true; 16];
-        let record = part.build_protection_record(&all, &all, &[0u8; 6]);
+        let record = part.build_protection_record(&all, &all, 0x33, &[0u8; 6]);
 
         assert!(record[..8].iter().all(|&b| b == 0xbb));
         assert_eq!(record[0x10], 0x33);
@@ -1267,6 +1289,17 @@ mod protection_tests {
         assert_eq!(part.flash_layout(&[0; 4]).code_end, 0x10000);
         let other = PARTS.get("sh79f6488").unwrap();
         assert_eq!(other.flash_layout(&[0; 8]).code_end, other.flash_size);
+    }
+
+    #[test]
+    fn boot_rom_sits_below_the_64k_boundary() {
+        let part = PARTS.get("sh79f6488").unwrap();
+        assert_eq!(part.boot_rom(), Some(0xfc00..0x10000));
+        assert_eq!(part.boot_rom_lock_addr(), 0x1100);
+        let small = PARTS.get("sh79f169").unwrap();
+        assert_eq!(small.boot_rom(), Some(0xfc00..0x10000));
+        assert_eq!(PARTS.get("sh68f90a").unwrap().boot_rom(), None);
+        assert_eq!(PARTS.get("sh68f881").unwrap().boot_rom(), None);
     }
 
     #[test]
@@ -1303,7 +1336,7 @@ mod protection_tests {
         let part = &sh68f90a::PART;
         let all = vec![true; 16];
         let pw = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-        let record = part.build_protection_record(&all, &all, &pw);
+        let record = part.build_protection_record(&all, &all, 0x33, &pw);
 
         assert_eq!(
             &record[PROTECTION_PASSWORD_OFFSET..PROTECTION_PASSWORD_OFFSET + 6],
@@ -1351,7 +1384,7 @@ mod protection_tests {
 
         let all = vec![true; 16];
         let none = vec![false; 16];
-        let record = part.build_protection_record(&all, &none, &[0u8; 6]);
+        let record = part.build_protection_record(&all, &none, 0, &[0u8; 6]);
 
         assert_eq!(&record[..8], &[0x33; 8]);
         assert_eq!(record[0x10], 0x00);
