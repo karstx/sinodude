@@ -98,10 +98,6 @@ pub mod sh68f902a;
 pub mod sh68f903a;
 pub mod sh68f90a;
 pub mod sh68f91;
-pub mod sh77p1651;
-pub mod sh77p1652;
-pub mod sh79e02;
-pub mod sh79e021;
 pub mod sh79f081;
 pub mod sh79f0819;
 pub mod sh79f0819a;
@@ -872,10 +868,6 @@ pub static PARTS: phf::Map<&'static str, &'static Part> = phf_map! {
     "sh68f902a" => &sh68f902a::PART,
     "sh68f903a" => &sh68f903a::PART,
     "sh68f91" => &sh68f91::PART,
-    "sh77p1651" => &sh77p1651::PART,
-    "sh77p1652" => &sh77p1652::PART,
-    "sh79e02" => &sh79e02::PART,
-    "sh79e021" => &sh79e021::PART,
     "sh79f081" => &sh79f081::PART,
     "sh79f0819" => &sh79f0819::PART,
     "sh79f0819a" => &sh79f0819a::PART,

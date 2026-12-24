@@ -658,6 +658,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  Skipped: not an 8051 part");
             continue;
         }
+        // The vendor's own tool removes its chip type 1 and 6 parts from its list.
+        if part.chip_type == 1 || part.chip_type == 6 {
+            println!("  Skipped: chip type {} is not supported", part.chip_type);
+            continue;
+        }
 
         // Generate part definition
         let rust_code = generate_rust_part_definition(&part);
