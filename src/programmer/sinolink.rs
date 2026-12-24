@@ -1311,7 +1311,14 @@ pub fn build_block(
         };
         set(4 * k, lock);
         set(4 * k + 1, lock);
-        set(4 * k + 2, inhibit && part.security_level != 4);
+        set(
+            4 * k + 2,
+            if part.security_level == 4 {
+                project.ssp_inhibit.get(k).copied().unwrap_or(false)
+            } else {
+                inhibit
+            },
+        );
         set(4 * k + 3, inhibit);
     }
     b[PROTECT_BYTES] = units.div_ceil(2) as u8;
@@ -1562,7 +1569,7 @@ impl SinoLinkProgrammer {
         let security_len = self.part.security_length();
         if let Some(v) = field(self.part.security.address, security_len) {
             if self.part.security_record_format == SecurityRecordFormat::Record19 {
-                let (read, write) = self.part.decode_protection_record(v);
+                let (read, write, _) = self.part.decode_protection_record(v);
                 let groups = self.part.protect_group_count();
                 let r = read.iter().filter(|&&b| b).count();
                 let w = write.iter().filter(|&&b| b).count();
@@ -2013,10 +2020,11 @@ impl SinoLinkProgrammer {
             PROTECTION_RECORD_LEN,
             "security",
         )?;
-        let (read, write) = self.part.decode_protection_record(&raw);
+        let (read, write, ssp_inhibit) = self.part.decode_protection_record(&raw);
         Ok(Protection {
             read,
             write,
+            ssp_inhibit,
             flags: raw.get(PROTECTION_FLAG_OFFSET).copied().unwrap_or(0),
             record: raw,
         })
@@ -2027,6 +2035,7 @@ impl SinoLinkProgrammer {
         &mut self,
         read_protect: &[bool],
         write_protect: &[bool],
+        ssp_inhibit: &[bool],
         flags: u8,
         new_password: Option<&[u8; PROTECTION_PASSWORD_LEN]>,
     ) -> Result<()> {
@@ -2058,9 +2067,13 @@ impl SinoLinkProgrammer {
         if let Some(p) = new_password {
             password = *p;
         }
-        let record =
-            self.part
-                .build_protection_record(read_protect, write_protect, flags, &password);
+        let record = self.part.build_protection_record(
+            read_protect,
+            write_protect,
+            ssp_inhibit,
+            flags,
+            &password,
+        );
 
         // Erased flash reads 0x00 here and programming only sets bits, so a bit already burnt
         // cannot be cleared without a mass erase.

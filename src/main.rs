@@ -334,7 +334,7 @@ fn cli() -> Command {
                         .required(false),
                 )
                 .arg(
-                    arg!(--ssp_inhibit "Stop the application from programming or erasing flash by itself. A mass erase clears it")
+                    arg!(--ssp_inhibit [GROUPS] "Stop the application from programming or erasing flash by itself. Some parts take it for the whole part, without a value; others per group, like --read_protect; some do not have it. A mass erase clears it")
                         .required(false),
                 )
                 .arg(
@@ -830,15 +830,46 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
             if sub_matches.get_flag("ultra_security") {
                 flags |= PROTECTION_FLAG_ULTRA_SECURITY;
             }
-            if sub_matches.get_flag("ssp_inhibit") {
-                flags |= PROTECTION_FLAG_SSP_INHIBIT;
+            let ssp_spec = sub_matches.get_one::<String>("ssp_inhibit");
+            let ssp_given = sub_matches.contains_id("ssp_inhibit")
+                && sub_matches.value_source("ssp_inhibit")
+                    == Some(clap::parser::ValueSource::CommandLine);
+            let mut ssp = vec![false; groups];
+            if ssp_given {
+                match (part.ssp_inhibit(), ssp_spec) {
+                    (SspInhibit::Flag, None) => flags |= PROTECTION_FLAG_SSP_INHIBIT,
+                    (SspInhibit::Flag, Some(_)) => {
+                        return Err(format!(
+                            "{} takes --ssp_inhibit for the whole part, without groups",
+                            part_name
+                        )
+                        .into())
+                    }
+                    (SspInhibit::PerGroup, Some(spec)) => {
+                        ssp = parse_group_spec(Some(spec.as_str()), groups)?
+                    }
+                    (SspInhibit::PerGroup, None) => {
+                        return Err(format!(
+                            "{} takes --ssp_inhibit per group: \"all\", or a list like 1,2,5-6",
+                            part_name
+                        )
+                        .into())
+                    }
+                    (SspInhibit::None, _) => {
+                        return Err(format!("{} has no SSP inhibit setting", part_name).into())
+                    }
+                }
             }
-            let applying =
-                read_spec.is_some() || write_spec.is_some() || new_password.is_some() || flags != 0;
+            let applying = read_spec.is_some()
+                || write_spec.is_some()
+                || new_password.is_some()
+                || flags != 0
+                || ssp_given;
             programmer.set_project(Project {
                 security: applying,
                 read_protect: parse_group_spec(read_spec.map(|s| s.as_str()), groups)?,
                 write_protect: parse_group_spec(write_spec.map(|s| s.as_str()), groups)?,
+                ssp_inhibit: ssp.clone(),
                 new_password,
                 protection_flags: flags,
                 ..Project::default()
@@ -856,15 +887,16 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Record: {}", hex_string(&prot.record));
                 let mut any = false;
                 for g in 0..groups {
-                    if prot.read[g] || prot.write[g] {
+                    if prot.read[g] || prot.write[g] || prot.ssp_inhibit[g] {
                         any = true;
                         println!(
-                            "  group {:<2} {:#06x}-{:#06x}  {}{}",
+                            "  group {:<2} {:#06x}-{:#06x}  {}{}{}",
                             g,
                             g * group_size,
                             (g + 1) * group_size - 1,
                             if prot.read[g] { "read " } else { "" },
-                            if prot.write[g] { "write" } else { "" },
+                            if prot.write[g] { "write " } else { "" },
+                            if prot.ssp_inhibit[g] { "ssp" } else { "" },
                         );
                     }
                 }
@@ -875,10 +907,12 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     "Ultra security: {}",
                     on_off(prot.flags & PROTECTION_FLAG_ULTRA_SECURITY != 0)
                 );
-                println!(
-                    "SSP inhibit: {}",
-                    on_off(prot.flags & PROTECTION_FLAG_SSP_INHIBIT != 0)
-                );
+                if part.ssp_inhibit() == SspInhibit::Flag {
+                    println!(
+                        "SSP inhibit: {}",
+                        on_off(prot.flags & PROTECTION_FLAG_SSP_INHIBIT != 0)
+                    );
+                }
                 if part.boot_rom().is_some() {
                     let lock = programmer.read_boot_rom_lock()?;
                     println!(
@@ -900,7 +934,7 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("Setting a customer password.");
                 }
                 eprintln!("This cannot be undone without a full mass erase.");
-                programmer.apply_protection(&read, &write, flags, new_password.as_ref())?;
+                programmer.apply_protection(&read, &write, &ssp, flags, new_password.as_ref())?;
                 eprintln!("Protection applied.");
             }
 

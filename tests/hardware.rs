@@ -5,7 +5,7 @@ mod ihex;
 #[path = "../src/parts/mod.rs"]
 mod parts;
 
-use parts::{Part, SecurityRecordFormat, PARTS};
+use parts::{Part, SecurityRecordFormat, SspInhibit, PARTS};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -932,15 +932,14 @@ fn protection_checks(s: &mut Suite) {
         &format!("write protection on group {}", g),
         |bench, blank| {
             bench.must_write(&a, &[])?;
-            bench.must(
-                "security",
-                &[
-                    "--write_protect",
-                    &g.to_string(),
-                    "--ultra_security",
-                    "--ssp_inhibit",
-                ],
-            )?;
+            let group = g.to_string();
+            let mut args = vec!["--write_protect", group.as_str(), "--ultra_security"];
+            match bench.part.ssp_inhibit() {
+                SspInhibit::Flag => args.push("--ssp_inhibit"),
+                SspInhibit::PerGroup => args.extend(["--ssp_inhibit", group.as_str()]),
+                SspInhibit::None => {}
+            }
+            bench.must("security", &args)?;
             let report = bench.run("security", &[]);
             let listed =
                 report.text.contains(&format!("group {} ", g)) && report.text.contains("write");
@@ -974,34 +973,56 @@ fn protection_checks(s: &mut Suite) {
         },
     );
 
-    for (flag, shown) in [
-        ("--ssp_inhibit", ["SSP inhibit: on", "Ultra security: off"]),
-        (
-            "--ultra_security",
-            ["Ultra security: on", "SSP inhibit: off"],
+    let ssp_inhibit = s.bench.part.ssp_inhibit();
+    let group = g.to_string();
+    let mut flags = vec![(
+        "ultra security",
+        vec!["--ultra_security"],
+        "Ultra security: on".to_string(),
+    )];
+    match ssp_inhibit {
+        SspInhibit::Flag => flags.push((
+            "SSP inhibit",
+            vec!["--ssp_inhibit"],
+            "SSP inhibit: on".to_string(),
+        )),
+        SspInhibit::PerGroup => flags.push((
+            "SSP inhibit on one group",
+            vec!["--ssp_inhibit", group.as_str()],
+            format!("group {} ", g),
+        )),
+        SspInhibit::None => s.check(
+            "--ssp_inhibit is refused on a part without it",
+            |bench, _| {
+                let out = bench.run("security", &["--ssp_inhibit"]);
+                expect(
+                    !out.ok && out.text.contains("has no SSP inhibit setting"),
+                    "--ssp_inhibit was accepted",
+                )
+            },
         ),
-    ] {
+    }
+    for (name, args, shown) in flags {
         s.check(
-            &format!("{} is set alone and cleared by a mass erase", flag),
+            &format!("{} is set alone and cleared by a mass erase", name),
             |bench, blank| {
                 bench.must_write(&a, &[])?;
-                bench.must("security", &[flag])?;
+                bench.must("security", &args)?;
                 let report = bench.run("security", &[]);
-                let listed = report.ok
-                    && shown.iter().all(|line| report.text.contains(line))
-                    && report.text.contains("(unprotected)");
+                let listed = report.ok && report.text.contains(&shown);
                 let hidden = !report.ok && report.text.contains("hides its identity");
                 let result = expect(
                     listed || hidden,
-                    "security neither shows the flag alone nor reports a hidden identity",
+                    "security neither shows the setting nor reports a hidden identity",
                 );
                 unlocked(bench, blank)?;
                 result?;
                 let report = bench.must("security", &[])?;
                 expect(
                     report.text.contains("Ultra security: off")
-                        && report.text.contains("SSP inhibit: off"),
-                    "the flag survived a mass erase",
+                        && report.text.contains("(unprotected)")
+                        && !report.text.contains("SSP inhibit: on"),
+                    "the setting survived a mass erase",
                 )
             },
         );

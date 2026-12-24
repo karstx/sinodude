@@ -7,6 +7,7 @@ pub use sinolink::*;
 pub struct Protection {
     pub read: Vec<bool>,
     pub write: Vec<bool>,
+    pub ssp_inhibit: Vec<bool>,
     pub flags: u8,
     pub record: Vec<u8>,
 }
@@ -31,6 +32,7 @@ pub struct Project {
     pub sectors: Option<(u32, u32)>,
     pub read_protect: Vec<bool>,
     pub write_protect: Vec<bool>,
+    pub ssp_inhibit: Vec<bool>,
     pub new_password: Option<[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
     /// Byte 0x10 of the protection record.
     pub protection_flags: u8,
@@ -80,6 +82,7 @@ pub trait Programmer {
         &mut self,
         read: &[bool],
         write: &[bool],
+        ssp_inhibit: &[bool],
         flags: u8,
         new_password: Option<&[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
     ) -> ProgResult<()>;
@@ -178,6 +181,7 @@ macro_rules! impl_programmer {
                 &mut self,
                 read: &[bool],
                 write: &[bool],
+                ssp_inhibit: &[bool],
                 flags: u8,
                 new_password: Option<&[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
             ) -> ProgResult<()> {
@@ -185,6 +189,7 @@ macro_rules! impl_programmer {
                     self,
                     read,
                     write,
+                    ssp_inhibit,
                     flags,
                     new_password,
                 )?)

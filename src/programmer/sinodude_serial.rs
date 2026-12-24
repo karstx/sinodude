@@ -572,7 +572,7 @@ impl SinodudeSerialProgrammer {
         if security_len > 0 && offset + security_len <= REGION_SIZE {
             let security_bits = buffer[offset..offset + security_len].to_vec();
             if self.chip_type.security_record_format == SecurityRecordFormat::Record19 {
-                let (read, write) = self.chip_type.decode_protection_record(&security_bits);
+                let (read, write, _) = self.chip_type.decode_protection_record(&security_bits);
                 let groups = self.chip_type.protect_group_count();
                 let r = read.iter().filter(|&&b| b).count();
                 let w = write.iter().filter(|&&b| b).count();
@@ -1092,10 +1092,11 @@ impl SinodudeSerialProgrammer {
         }
         let addr = self.chip_type.security.address;
         let raw = self.read_region(Region::Custom, addr, PROTECTION_RECORD_LEN)?;
-        let (read, write) = self.chip_type.decode_protection_record(&raw);
+        let (read, write, ssp_inhibit) = self.chip_type.decode_protection_record(&raw);
         Ok(Protection {
             read,
             write,
+            ssp_inhibit,
             flags: raw.get(PROTECTION_FLAG_OFFSET).copied().unwrap_or(0),
             record: raw,
         })
@@ -1105,6 +1106,7 @@ impl SinodudeSerialProgrammer {
         &mut self,
         read_protect: &[bool],
         write_protect: &[bool],
+        ssp_inhibit: &[bool],
         flags: u8,
         new_password: Option<&[u8; PROTECTION_PASSWORD_LEN]>,
     ) -> Result<(), SinodudeSerialProgrammerError> {
@@ -1137,9 +1139,13 @@ impl SinodudeSerialProgrammer {
             password = *p;
         }
 
-        let record =
-            self.chip_type
-                .build_protection_record(read_protect, write_protect, flags, &password);
+        let record = self.chip_type.build_protection_record(
+            read_protect,
+            write_protect,
+            ssp_inhibit,
+            flags,
+            &password,
+        );
 
         for (i, (&want, &have)) in record.iter().zip(existing.iter()).enumerate() {
             if have & !want != 0 {

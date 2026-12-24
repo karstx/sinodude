@@ -7,6 +7,16 @@ pub fn hex_string(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// How a part stops its application from programming or erasing flash by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SspInhibit {
+    None,
+    /// One flag for the whole part.
+    Flag,
+    /// One bit per protection group.
+    PerGroup,
+}
+
 pub const MAX_PROTECT_GROUPS: usize = 32;
 
 pub const PROTECTION_BITMAP_LEN: usize = 0x10;
@@ -610,6 +620,15 @@ impl Part {
 
     /// The information block byte that locks the boot ROM. A whole-chip erase mode 2 leaves it
     /// locked; writing 0 in the same session opens the boot ROM for writing and reading.
+    /// Where the part keeps its SSP inhibit setting, if it has one.
+    pub fn ssp_inhibit(&self) -> SspInhibit {
+        match self.security_level {
+            3 | 5 => SspInhibit::Flag,
+            4 => SspInhibit::PerGroup,
+            _ => SspInhibit::None,
+        }
+    }
+
     pub fn boot_rom_lock_addr(&self) -> u32 {
         self.customer_id.address + 0x100
     }
@@ -689,6 +708,7 @@ impl Part {
         &self,
         read_protect: &[bool],
         write_protect: &[bool],
+        ssp_inhibit: &[bool],
         flags: u8,
         password: &[u8; 6],
     ) -> Vec<u8> {
@@ -709,6 +729,11 @@ impl Part {
                     0b1100
                 };
             }
+            if self.ssp_inhibit() == SspInhibit::PerGroup
+                && ssp_inhibit.get(group).copied().unwrap_or(false)
+            {
+                nibble |= 0b0100;
+            }
             let bit = group * 4;
             record[bit / 8] |= nibble << (bit % 8);
         }
@@ -720,10 +745,12 @@ impl Part {
         record
     }
 
-    pub fn decode_protection_record(&self, record: &[u8]) -> (Vec<bool>, Vec<bool>) {
+    /// Read protection, write protection and SSP inhibit, per group.
+    pub fn decode_protection_record(&self, record: &[u8]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
         let groups = self.protect_group_count();
         let mut read_protect = vec![false; groups];
         let mut write_protect = vec![false; groups];
+        let mut ssp_inhibit = vec![false; groups];
 
         for group in 0..groups {
             let bit = group * 4;
@@ -737,9 +764,10 @@ impl Part {
             } else {
                 nibble & 0b0100 != 0
             };
+            ssp_inhibit[group] = self.ssp_inhibit() == SspInhibit::PerGroup && nibble & 0b0100 != 0;
         }
 
-        (read_protect, write_protect)
+        (read_protect, write_protect, ssp_inhibit)
     }
 
     pub fn security_length(&self) -> usize {
@@ -1129,7 +1157,7 @@ mod protection_tests {
         }
         let write = vec![false; 16];
 
-        let record = part.build_protection_record(&read, &write, 0, &[0u8; 6]);
+        let record = part.build_protection_record(&read, &write, &[], 0, &[0u8; 6]);
         assert_eq!(record.len(), PROTECTION_RECORD_LEN);
         assert_eq!(
             &record[..8],
@@ -1139,9 +1167,27 @@ mod protection_tests {
         assert!(record[8..0x10].iter().all(|&b| b == 0));
         assert!(record[0x11..].iter().all(|&b| b == 0));
 
-        let (decoded_read, decoded_write) = part.decode_protection_record(&record);
+        let (decoded_read, decoded_write, _) = part.decode_protection_record(&record);
         assert_eq!(decoded_read, read);
         assert_eq!(decoded_write, write);
+    }
+
+    #[test]
+    fn ssp_inhibit_is_a_group_bit_only_on_security_level_4() {
+        let part = &sh68f90a::PART;
+        assert_eq!(part.ssp_inhibit(), SspInhibit::PerGroup);
+        let mut ssp = vec![false; 16];
+        ssp[1] = true;
+        let record = part.build_protection_record(&[], &[], &ssp, 0, &[0u8; 6]);
+        assert_eq!(record[0], 0x40);
+        assert_eq!(part.decode_protection_record(&record).2, ssp);
+
+        let part = &sh68f881::PART;
+        assert_eq!(part.ssp_inhibit(), SspInhibit::Flag);
+        let record = part.build_protection_record(&[], &[], &ssp, 0, &[0u8; 6]);
+        assert_eq!(record[0], 0);
+
+        assert_eq!(sh79f081a::PART.ssp_inhibit(), SspInhibit::None);
     }
 
     #[test]
@@ -1152,12 +1198,12 @@ mod protection_tests {
         assert_eq!(part.protect_group_count(), 16);
 
         let all = vec![true; 16];
-        let record = part.build_protection_record(&all, &all, 0x33, &[0u8; 6]);
+        let record = part.build_protection_record(&all, &all, &[], 0x33, &[0u8; 6]);
 
         assert!(record[..8].iter().all(|&b| b == 0xbb));
         assert_eq!(record[0x10], 0x33);
 
-        let (r, w) = part.decode_protection_record(&record);
+        let (r, w, _) = part.decode_protection_record(&record);
         assert_eq!(r, all);
         assert_eq!(w, all);
     }
@@ -1232,7 +1278,7 @@ mod protection_tests {
         let part = &sh68f90a::PART;
         let all = vec![true; 16];
         let pw = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-        let record = part.build_protection_record(&all, &all, 0x33, &pw);
+        let record = part.build_protection_record(&all, &all, &[], 0x33, &pw);
 
         assert_eq!(
             &record[PROTECTION_PASSWORD_OFFSET..PROTECTION_PASSWORD_OFFSET + 6],
@@ -1273,12 +1319,12 @@ mod protection_tests {
 
         let all = vec![true; 16];
         let none = vec![false; 16];
-        let record = part.build_protection_record(&all, &none, 0, &[0u8; 6]);
+        let record = part.build_protection_record(&all, &none, &[], 0, &[0u8; 6]);
 
         assert_eq!(&record[..8], &[0x33; 8]);
         assert_eq!(record[0x10], 0x00);
 
-        let (r, w) = part.decode_protection_record(&record);
+        let (r, w, _) = part.decode_protection_record(&record);
         assert_eq!(r, all);
         assert_eq!(w, none);
     }
