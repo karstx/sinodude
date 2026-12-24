@@ -22,7 +22,7 @@ use atmega_hal::{
 
 // Firmware version
 const VERSION_MAJOR: u8 = 4;
-const VERSION_MINOR: u8 = 0;
+const VERSION_MINOR: u8 = 1;
 
 // Serial protocol commands
 mod cmd {
@@ -711,6 +711,9 @@ impl IcpController {
         let Some(chip_type) = self.chip_type else {
             return false;
         };
+        if data.is_empty() {
+            return false;
+        }
 
         self.icp_select_program_space(chip_type);
 
@@ -733,6 +736,15 @@ impl IcpController {
         self.send_icp_byte(0x0a);
         self.send_icp_byte(0x09);
         self.send_icp_byte(0x06);
+
+        if data.len() == 1 {
+            self.send_icp_byte(0x00);
+            self.send_icp_byte(0xaa);
+            let echo = self.exchange_icp_byte(0x00);
+            self.send_icp_byte(0x00);
+            return echo == data[0];
+        }
+
         self.send_icp_byte(data[1]);
 
         self.delay_us(10);
