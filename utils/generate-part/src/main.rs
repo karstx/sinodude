@@ -653,6 +653,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
+        // Levels above 5 are the vendor's Andes and 32-bit parts, which sinodude cannot program.
+        if part.security_level > 5 {
+            println!("  Skipped: not an 8051 part");
+            continue;
+        }
+
         // Generate part definition
         let rust_code = generate_rust_part_definition(&part);
         let output_filename = format!(
