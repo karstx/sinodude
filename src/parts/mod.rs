@@ -643,11 +643,21 @@ impl Part {
 
     /// Where code can go in flash. ChipType 7 parts take a boot (ISP) area off the top of the flash
     /// address space and a data EEPROM hole below it, both sized by option byte 7.
+    /// Flash the code may use. Parts with custom block 1 keep their option fields in the last 64
+    /// bytes of flash.
+    pub fn code_size(&self) -> usize {
+        if self.custom_block == 1 {
+            self.flash_size - 0x40
+        } else {
+            self.flash_size
+        }
+    }
+
     pub fn flash_layout(&self, options: &[u8]) -> FlashLayout {
         let all = FlashLayout {
-            code_end: self.flash_size,
-            boot_start: self.flash_size,
-            flash_size: self.flash_size,
+            code_end: self.code_size(),
+            boot_start: self.code_size(),
+            flash_size: self.code_size(),
         };
         let Some((isp, eeprom)) = self.option_area_sizes(options) else {
             return all;
@@ -1162,6 +1172,16 @@ mod protection_tests {
         let (decoded_read, decoded_write, _) = part.decode_protection_record(&record);
         assert_eq!(decoded_read, read);
         assert_eq!(decoded_write, write);
+    }
+
+    #[test]
+    fn fields_in_flash_are_kept_out_of_the_code_image() {
+        let part = &md001::PART;
+        assert_eq!(part.options_region(), Region::Flash);
+        assert_eq!(part.code_size(), 0x3fc0);
+        let image = vec![0x5a; part.flash_size];
+        assert_eq!(part.flash_layout(&[]).writable_len(&image), Ok(0x3fc0));
+        assert_eq!(sh68f89::PART.code_size(), sh68f89::PART.flash_size);
     }
 
     #[test]

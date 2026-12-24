@@ -449,15 +449,14 @@ impl SinodudeSerialProgrammer {
     }
 
     fn product_block_addr(&self) -> Result<u32, SinodudeSerialProgrammerError> {
-        match self.chip_type.custom_block {
-            0x02 => Ok(0x0A00),
-            0x03 => Ok(0x1200),
-            0x04 => Ok(0x2200),
-            _ => Err(SinodudeSerialProgrammerError::OperationFailed),
-        }
+        Ok(self.chip_type.customer_id.address + 0x200)
     }
 
     pub fn get_part_number(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
+        // These parts keep their fields in flash and carry no part number to check.
+        if self.chip_type.custom_block == 1 {
+            return Ok(());
+        }
         let custom_block_addr = self.product_block_addr()?;
         self.send_command(cmd::CMD_READ_CUSTOM_REGION)?;
         self.send_bytes(&custom_block_addr.to_le_bytes())?; // Address
@@ -1061,7 +1060,7 @@ impl SinodudeSerialProgrammer {
                     security.address, security_length
                 );
                 let zeros = vec![0u8; security_length];
-                self.write_custom_region(security.address, &zeros)?;
+                self.write_fields(security.address, &zeros)?;
                 self.stored_security = Some(zeros);
             }
         }
@@ -1161,11 +1160,27 @@ impl SinodudeSerialProgrammer {
             "Writing protection record ({} bytes) at {:#x}...",
             PROTECTION_RECORD_LEN, self.chip_type.security.address
         );
-        self.write_custom_region(self.chip_type.security.address, &record)
+        self.write_fields(self.chip_type.security.address, &record)
     }
 
     fn part_label(&self) -> String {
         hex_string(&self.chip_type.part_number)
+    }
+
+    /// Write the customer fields, which sit in code flash on some parts.
+    fn write_fields(
+        &mut self,
+        addr: u32,
+        data: &[u8],
+    ) -> Result<(), SinodudeSerialProgrammerError> {
+        if self.chip_type.options_region() == Region::Custom {
+            return self.write_custom_region(addr, data);
+        }
+        self.write_chunk(addr, data)?;
+        if self.read_region(Region::Flash, addr, data.len())? != data {
+            return Err(SinodudeSerialProgrammerError::WriteFailed(addr));
+        }
+        Ok(())
     }
 
     pub fn write_custom_region(
@@ -1216,7 +1231,7 @@ impl SinodudeSerialProgrammer {
     ) -> Result<(), SinodudeSerialProgrammerError> {
         let field = &self.chip_type.customer_id;
         eprintln!("Writing customer ID at {:#x}...", field.address);
-        self.write_custom_region(field.address, data)?;
+        self.write_fields(field.address, data)?;
         Ok(())
     }
 
@@ -1226,7 +1241,7 @@ impl SinodudeSerialProgrammer {
     ) -> Result<(), SinodudeSerialProgrammerError> {
         let field = &self.chip_type.operation_number;
         eprintln!("Writing operation number at {:#x}...", field.address);
-        self.write_custom_region(field.address, data)?;
+        self.write_fields(field.address, data)?;
         Ok(())
     }
 
@@ -1284,7 +1299,7 @@ impl SinodudeSerialProgrammer {
                 "Writing customer option ({} bytes) at {:#x}...",
                 first_part_size, field.address
             );
-            self.write_custom_region(field.address, &data[..first_part_size])?;
+            self.write_fields(field.address, &data[..first_part_size])?;
         }
         Ok(())
     }
@@ -1300,7 +1315,7 @@ impl SinodudeSerialProgrammer {
 
         let field = &self.chip_type.security;
         eprintln!("Writing security at {:#x}...", field.address);
-        self.write_custom_region(field.address, data)?;
+        self.write_fields(field.address, data)?;
         Ok(())
     }
 
@@ -1310,7 +1325,7 @@ impl SinodudeSerialProgrammer {
     ) -> Result<(), SinodudeSerialProgrammerError> {
         let field = &self.chip_type.serial_number;
         eprintln!("Writing serial number at {:#x}...", field.address);
-        self.write_custom_region(field.address, data)?;
+        self.write_fields(field.address, data)?;
         Ok(())
     }
 
@@ -1424,7 +1439,7 @@ impl SinodudeSerialProgrammer {
             "Writing custom fields region ({} bytes) at {:#x}...",
             REGION_SIZE, customer_id_addr
         );
-        self.write_custom_region(customer_id_addr, &buffer)?;
+        self.write_fields(customer_id_addr, &buffer)?;
 
         // Write upper part of customer_option to 0x1100 if present
         if let Some(upper) = customer_option_upper {
@@ -1460,7 +1475,7 @@ impl SinodudeSerialProgrammer {
     }
 
     pub fn write_flash(&mut self, firmware: &[u8]) -> Result<(), SinodudeSerialProgrammerError> {
-        let flash_size = self.chip_type.flash_size.min(firmware.len());
+        let flash_size = self.chip_type.code_size().min(firmware.len());
 
         eprintln!("Writing {} bytes to flash...", flash_size);
 
@@ -1560,7 +1575,7 @@ impl SinodudeSerialProgrammer {
         start_addr: usize,
         end_addr: usize,
     ) -> Result<(), SinodudeSerialProgrammerError> {
-        let flash_size = self.chip_type.flash_size.min(firmware.len());
+        let flash_size = self.chip_type.code_size().min(firmware.len());
         let start_addr = start_addr.min(flash_size);
         let end_addr = end_addr.min(flash_size);
         let range_size = end_addr.saturating_sub(start_addr);

@@ -22,7 +22,7 @@ use atmega_hal::{
 
 // Firmware version
 const VERSION_MAJOR: u8 = 4;
-const VERSION_MINOR: u8 = 1;
+const VERSION_MINOR: u8 = 2;
 
 // Serial protocol commands
 mod cmd {
@@ -610,6 +610,79 @@ impl IcpController {
         value
     }
 
+    fn clock(&mut self, count: u16) {
+        for _ in 0..count {
+            self.delay_us(2);
+            self.tck_high();
+            self.delay_us(2);
+            self.tck_low();
+        }
+    }
+
+    fn icp_set_address_type0(&mut self, addr: u32) {
+        self.send_icp_byte(0x46);
+        self.send_icp_byte(0xfe);
+        self.send_icp_byte(0xff);
+        self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_L);
+        self.send_icp_byte((addr & 0xFF) as u8);
+        self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_H);
+        self.send_icp_byte(((addr & 0xFF00) >> 8) as u8);
+    }
+
+    // Chip type 0 programs one byte per command and answers each with the byte it stored.
+    fn icp_write_region_type0(&mut self, addr: u32, data: &[u8], cmd: u8) -> bool {
+        self.icp_set_address_type0(addr);
+        for &byte in data {
+            self.send_icp_byte(icp_cmd::ICP_SET_IB_DATA);
+            self.send_icp_byte(byte);
+            self.send_icp_byte(cmd);
+            self.send_icp_byte(0x05);
+            self.send_icp_byte(0x0a);
+            self.send_icp_byte(0x09);
+            self.send_icp_byte(0x06);
+            self.clock(17);
+            self.delay_us(32);
+            self.clock(46);
+            if !self.tdo_read() {
+                return false;
+            }
+            if self.receive_icp_byte() != byte {
+                return false;
+            }
+        }
+        self.send_icp_byte(icp_cmd::ICP_PING);
+        self.send_icp_byte(0xff);
+        true
+    }
+
+    // Chip type 0 takes no erase opcode: the same command erases the whole chip or one sector.
+    fn icp_erase_type0(&mut self, addr: u32) -> bool {
+        self.icp_set_address_type0(addr);
+        self.send_icp_byte(icp_cmd::ICP_SET_IB_DATA);
+        self.send_icp_byte(0x00);
+        self.send_icp_byte(((addr & 0xFF0000) >> 16) as u8);
+        self.send_icp_byte(0x05);
+        self.send_icp_byte(0x0a);
+        self.send_icp_byte(0x09);
+        self.send_icp_byte(0x06);
+        self.clock(16);
+        self.tck_high();
+        self.delay.delay_ms(30u8);
+        self.tck_low();
+        self.delay.delay_ms(30u8);
+        self.clock(800);
+        self.delay.delay_ms(2u8);
+        for _ in 0..40 {
+            self.clock(1);
+            if self.tdo_read() {
+                self.clock(9);
+                self.tck_high();
+                return true;
+            }
+        }
+        false
+    }
+
     fn icp_select_program_space(&mut self, chip_type: u8) {
         let space: u8 = match chip_type {
             0 => 0xfe,
@@ -714,6 +787,10 @@ impl IcpController {
         if data.is_empty() {
             return false;
         }
+        let cmd = if custom_block { 0xa5 } else { 0x6e };
+        if chip_type == 0 {
+            return self.icp_write_region_type0(addr, data, cmd);
+        }
 
         self.icp_select_program_space(chip_type);
 
@@ -729,8 +806,6 @@ impl IcpController {
         self.send_icp_byte(icp_cmd::ICP_SET_IB_DATA);
         self.send_icp_byte(data[0]);
 
-        // Command byte: 0xa5 for custom region, 0x6e for flash
-        let cmd = if custom_block { 0xa5 } else { 0x6e };
         self.send_icp_byte(cmd);
         self.send_icp_byte(0x15);
         self.send_icp_byte(0x0a);
@@ -799,6 +874,9 @@ impl IcpController {
         let Some(chip_type) = self.chip_type else {
             return false;
         };
+        if chip_type == 0 {
+            return self.icp_erase_type0(0);
+        }
 
         self.icp_select_erase_space();
 
@@ -852,6 +930,9 @@ impl IcpController {
         let Some(chip_type) = self.chip_type else {
             return false;
         };
+        if chip_type == 0 {
+            return self.icp_erase_type0(addr);
+        }
 
         self.icp_select_erase_space();
 
