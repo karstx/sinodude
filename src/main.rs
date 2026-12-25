@@ -702,6 +702,16 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            if let Some((byte, bits, want)) = customer_option
+                .as_deref()
+                .and_then(|given| part.fixed_option_bits_changed(given))
+            {
+                return Err(format!(
+                    "code option byte {} must have {:#04x} in its bits {:#04x}, which {} fixes",
+                    byte, want, bits, part_name
+                )
+                .into());
+            }
             let boot_rom_lock = sub_matches.get_flag("boot_rom_lock");
             let boot_rom = match sub_matches.get_one::<String>("boot_rom") {
                 Some(file) => {

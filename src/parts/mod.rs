@@ -788,6 +788,18 @@ impl Part {
 
     /// Returns the non-editable default bits for the upper code options (bytes 4+).
     /// Returns None if option_byte_count <= 4.
+    /// The first upper option byte of `options` that differs from the part's fixed bits, with
+    /// those bits and the value they must have. The fixed bits of the upper bytes are written
+    /// right after a mass erase, so a different value cannot be programmed.
+    pub fn fixed_option_bits_changed(&self, options: &[u8]) -> Option<(usize, u8, u8)> {
+        let fixed = self.upper_code_option_defaults()?;
+        (4..options.len().min(self.option_byte_count)).find_map(|i| {
+            let bits = !self.code_option_mask.get(i).copied().unwrap_or(0xff);
+            let want = fixed[i - 4];
+            (options[i] & bits != want).then_some((i, bits, want))
+        })
+    }
+
     pub fn upper_code_option_defaults(&self) -> Option<Vec<u8>> {
         if self.option_byte_count <= 4 {
             return None;
@@ -1144,6 +1156,7 @@ pub fn find_parts_by_part_number(part_number: &[u8; 5]) -> Vec<&'static str> {
 #[cfg(test)]
 mod protection_tests {
     use super::*;
+    use hex_literal::hex;
 
     #[test]
     fn sh68f89_factory_record_round_trips() {
@@ -1182,6 +1195,28 @@ mod protection_tests {
         let image = vec![0x5a; part.flash_size];
         assert_eq!(part.flash_layout(&[]).writable_len(&image), Ok(0x3fc0));
         assert_eq!(sh68f89::PART.code_size(), sh68f89::PART.flash_size);
+    }
+
+    #[test]
+    fn changed_fixed_bits_of_the_upper_options_are_found() {
+        let part = &sh68f902::PART;
+        assert_eq!(
+            part.fixed_option_bits_changed(&hex!("a4c063c00f000088")),
+            None
+        );
+        assert_eq!(
+            part.fixed_option_bits_changed(&hex!("a4c063c00f000086")),
+            Some((7, 0xff, 0x88))
+        );
+        assert_eq!(part.fixed_option_bits_changed(&hex!("00000000")), None);
+        assert_eq!(
+            sh79f6442::PART.fixed_option_bits_changed(&hex!("0000000060000086")),
+            None
+        );
+        assert_eq!(
+            sh68f89::PART.fixed_option_bits_changed(&hex!("ffffffff")),
+            None
+        );
     }
 
     #[test]

@@ -727,6 +727,33 @@ fn layout_checks(s: &mut Suite) {
     if options.len() < 8 {
         return;
     }
+    let fixed = (4..8).find_map(|i| {
+        let bits = !part.code_option_mask[i];
+        (bits != 0).then(|| (i, 1u8 << bits.trailing_zeros()))
+    });
+    if let Some((byte, bit)) = fixed {
+        let mut changed = options.clone();
+        changed[byte] ^= bit;
+        let changed = parts::hex_string(&changed);
+        s.check(
+            "code options that change fixed bits are refused before the erase",
+            |bench, _| {
+                bench.must_write(&a, &[])?;
+                let out = bench.write_flash(&a, &["--customer_option", &changed]);
+                expect(
+                    !out.ok && out.text.contains("fixes"),
+                    "options changing fixed bits were accepted",
+                )?;
+                let got = bench.read(&[])?;
+                expect(got.flash == a, "the refused write changed flash")?;
+                expect(
+                    got.code_options.as_deref() == Some(current.as_str()),
+                    "the refused write changed the code options",
+                )
+            },
+        );
+    }
+
     options[7] = (options[7] & 0x0f) | 0x70;
     if part.flash_layout(&options).boot_start == size {
         return;
