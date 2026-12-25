@@ -582,7 +582,7 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                 .transpose()?;
 
             // Parse and validate address range before connecting
-            let sector_size = part.sector_size;
+            let sector_size = part.sector_size.bytes();
             let start_addr = sub_matches
                 .get_one::<String>("start_addr")
                 .map(|s| parse_addr(s))
@@ -962,7 +962,7 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Parse and validate address range before connecting
-            let sector_size = part.sector_size;
+            let sector_size = part.sector_size.bytes();
             let start_addr = sub_matches
                 .get_one::<String>("start_addr")
                 .map(|s| parse_addr(s))

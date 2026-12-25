@@ -546,22 +546,78 @@ impl SecurityLevel {
     }
 }
 
+/// The size of one erasable sector of code flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectorSize {
+    S512,
+    S1024,
+    S2048,
+}
+
+impl SectorSize {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::S512 => 512,
+            Self::S1024 => 1024,
+            Self::S2048 => 2048,
+        }
+    }
+}
+
+/// A part's code option bytes: the values a blank part gets, and which bits the user may change
+/// (mask bit 1). Parts with eight bytes keep the upper four apart from the first four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeOptions {
+    Four { defaults: [u8; 4], mask: [u8; 4] },
+    Eight { defaults: [u8; 8], mask: [u8; 8] },
+}
+
+impl CodeOptions {
+    pub const fn count(&self) -> usize {
+        match self {
+            Self::Four { .. } => 4,
+            Self::Eight { .. } => 8,
+        }
+    }
+
+    pub fn defaults(&self) -> &[u8] {
+        match self {
+            Self::Four { defaults, .. } => defaults,
+            Self::Eight { defaults, .. } => defaults,
+        }
+    }
+
+    pub fn mask(&self) -> &[u8] {
+        match self {
+            Self::Four { mask, .. } => mask,
+            Self::Eight { mask, .. } => mask,
+        }
+    }
+
+    /// The fixed bits of the upper four bytes, on parts that have them.
+    pub fn upper_fixed(&self) -> Option<[u8; 4]> {
+        match self {
+            Self::Four { .. } => None,
+            Self::Eight { defaults, mask } => {
+                Some(std::array::from_fn(|i| defaults[4 + i] & !mask[4 + i]))
+            }
+        }
+    }
+}
+
 pub struct Part {
     pub part_number: [u8; 5],
     pub chip_type: ChipType,
     pub custom_block: CustomBlock,
-    pub product_block: u8,
     pub flash_size: usize,
     pub eeprom_size: usize,
-    pub default_code_options: &'static [u8],
-    pub code_option_mask: &'static [u8],
+    pub code_options: CodeOptions,
     pub jtag_id: u16,
-    pub sector_size: usize,
-    pub option_byte_count: usize,
+    pub sector_size: SectorSize,
     pub security_level: SecurityLevel,
-    pub bank_type: u8,
+    pub bank_type: bool,
     /// `.gpt` RESETPIN: the reset line level the programmer holds during entry.
-    pub reset_pin: u8,
+    pub reset_pin: bool,
     /// `.gpt` EraseDelay, in 10 ms units; 0 means the programmer's own 300 ms.
     pub erase_delay: u8,
     /// `.gpt` Frequency_Division: overrides the single-wire speed the programmer negotiates.
@@ -569,13 +625,13 @@ pub struct Part {
     /// `.gpt` WriterCapacity: the feature bits ProWriter gates its options on.
     pub writer_capacity: u32,
     /// `.gpt` IAP: the part can reserve a boot (ISP) area.
-    pub iap: u8,
+    pub iap: bool,
     /// `.gpt` ISPSIZE in bytes, before any option-byte rewrite.
     pub isp_size: u32,
     /// `.gpt` ChipVersion.
     pub chip_version: u32,
     /// `.gpt` PartNumAddress.
-    pub part_num_address: u32,
+    pub part_num_address: Option<u32>,
     pub customer_id: AddressField,
     pub operation_number: AddressField,
     pub customer_option: AddressField,
@@ -672,7 +728,7 @@ impl Part {
     /// Where the boot ROM of a part that has one sits in the information block. It is a memory of
     /// its own: the code flash at the same addresses is ordinary flash.
     pub fn boot_rom(&self) -> Option<std::ops::Range<u32>> {
-        if self.iap != 1 || self.isp_size == 0 {
+        if !self.iap || self.isp_size == 0 {
             return None;
         }
         let top = (self.flash_size as u32).next_multiple_of(0x10000);
@@ -756,11 +812,11 @@ impl Part {
     }
 
     pub fn protect_group_size(&self) -> usize {
-        self.sector_size * self.sectors_per_protect_bit()
+        self.sector_size.bytes() * self.sectors_per_protect_bit()
     }
 
     pub fn protect_group_count(&self) -> usize {
-        let sectors = self.flash_size.div_ceil(self.sector_size);
+        let sectors = self.flash_size.div_ceil(self.sector_size.bytes());
         sectors
             .div_ceil(self.sectors_per_protect_bit())
             .min(MAX_PROTECT_GROUPS)
@@ -771,7 +827,7 @@ impl Part {
     /// everything past group 31 unprotected.
     pub fn protection_exceeds_record(&self) -> bool {
         self.flash_size
-            .div_ceil(self.sector_size)
+            .div_ceil(self.sector_size.bytes())
             .div_ceil(self.sectors_per_protect_bit())
             > MAX_PROTECT_GROUPS
     }
@@ -858,32 +914,17 @@ impl Part {
     /// those bits and the value they must have. The fixed bits of the upper bytes are written
     /// right after a mass erase, so a different value cannot be programmed.
     pub fn fixed_option_bits_changed(&self, options: &[u8]) -> Option<(usize, u8, u8)> {
-        let fixed = self.upper_code_option_defaults()?;
-        (4..options.len().min(self.option_byte_count)).find_map(|i| {
-            let bits = !self.code_option_mask.get(i).copied().unwrap_or(0xff);
+        let fixed = self.code_options.upper_fixed()?;
+        let mask = self.code_options.mask();
+        (4..options.len().min(8)).find_map(|i| {
+            let bits = !mask[i];
             let want = fixed[i - 4];
             (options[i] & bits != want).then_some((i, bits, want))
         })
     }
 
     pub fn upper_code_option_defaults(&self) -> Option<Vec<u8>> {
-        if self.option_byte_count <= 4 {
-            return None;
-        }
-
-        let upper_len = self.option_byte_count - 4;
-        let mut upper = vec![0u8; upper_len];
-
-        // For each byte, use non-editable bits from defaults (mask 0 = not editable)
-        for (i, byte) in upper.iter_mut().enumerate() {
-            let idx = 4 + i;
-            if idx < self.default_code_options.len() && idx < self.code_option_mask.len() {
-                // Non-editable bits: defaults & !mask
-                *byte = self.default_code_options[idx] & !self.code_option_mask[idx];
-            }
-        }
-
-        Some(upper)
+        self.code_options.upper_fixed().map(|fixed| fixed.to_vec())
     }
 }
 

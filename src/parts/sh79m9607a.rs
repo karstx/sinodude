@@ -1,8 +1,8 @@
 // Auto-generated from GPT file for SH79M9607A
 
 use super::{
-    AddressField, ChipType, CustomBlock, OptionInfo, Options, Part, SecurityLevel,
-    SecurityRecordFormat, Voltage,
+    AddressField, ChipType, CodeOptions, CustomBlock, OptionInfo, Options, Part, SectorSize,
+    SecurityLevel, SecurityRecordFormat, Voltage,
 };
 use hex_literal::hex;
 use indexmap::IndexMap;
@@ -11,24 +11,24 @@ pub const PART: Part = Part {
     part_number: hex!("79b9607a00"),
     chip_type: ChipType::Type2,
     custom_block: CustomBlock::Info0800,
-    product_block: 0x01,
     flash_size: 16384,
     eeprom_size: 2048,
-    default_code_options: &hex!("0000b086"),
-    code_option_mask: &hex!("f8f8ff27"),
+    code_options: CodeOptions::Four {
+        defaults: hex!("0000b086"),
+        mask: hex!("f8f8ff27"),
+    },
     jtag_id: 0x166b,
-    sector_size: 1024,
-    option_byte_count: 4,
+    sector_size: SectorSize::S1024,
     security_level: SecurityLevel::Level5,
-    bank_type: 1,
-    reset_pin: 0,
+    bank_type: true,
+    reset_pin: false,
     erase_delay: 30,
     frequency_division: 0,
     writer_capacity: 0x4d7ff,
-    iap: 0,
+    iap: false,
     isp_size: 0,
     chip_version: 0,
-    part_num_address: 0x0,
+    part_num_address: None,
     customer_id: AddressField { address: 0x0800 },
     operation_number: AddressField { address: 0x0804 },
     customer_option: AddressField { address: 0x0806 },

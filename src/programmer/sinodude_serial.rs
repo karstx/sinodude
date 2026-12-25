@@ -606,7 +606,7 @@ impl SinodudeSerialProgrammer {
 
         // Extract and handle code options
         let field = &self.chip_type.customer_option;
-        let option_byte_count = self.chip_type.option_byte_count;
+        let option_byte_count = self.chip_type.code_options.count();
         let offset = (field.address - customer_id_addr) as usize;
         let first_part_size = 4.min(option_byte_count);
 
@@ -627,7 +627,7 @@ impl SinodudeSerialProgrammer {
 
         // Check if non-editable bits differ from defaults (only upper bytes for >4-byte options)
         if let Some(expected_upper) = self.chip_type.upper_code_option_defaults() {
-            let mask = self.chip_type.code_option_mask;
+            let mask = self.chip_type.code_options.mask();
             for (i, &expected) in expected_upper.iter().enumerate() {
                 let idx = 4 + i;
                 if idx < code_options.len() {
@@ -888,7 +888,7 @@ impl SinodudeSerialProgrammer {
         start_addr: u32,
         end_addr: u32,
     ) -> Result<(), SinodudeSerialProgrammerError> {
-        let sector_size = self.chip_type.sector_size as u32;
+        let sector_size = self.chip_type.sector_size.bytes() as u32;
         let first_sector = start_addr / sector_size;
         let last_sector = (end_addr.saturating_sub(1)) / sector_size;
         let num_sectors = last_sector - first_sector + 1;
@@ -1248,18 +1248,18 @@ impl SinodudeSerialProgrammer {
         data: &[u8],
     ) -> Result<(), SinodudeSerialProgrammerError> {
         // Validate length
-        if data.len() > self.chip_type.option_byte_count {
+        if data.len() > self.chip_type.code_options.count() {
             return Err(
                 SinodudeSerialProgrammerError::CustomerOptionLengthExceeded {
                     provided: data.len(),
-                    max: self.chip_type.option_byte_count,
+                    max: self.chip_type.code_options.count(),
                 },
             );
         }
 
         // Validate that non-editable bits match default values
-        let mask = self.chip_type.code_option_mask;
-        let defaults = self.chip_type.default_code_options;
+        let mask = self.chip_type.code_options.mask();
+        let defaults = self.chip_type.code_options.defaults();
         for (i, &byte) in data.iter().enumerate() {
             if i < mask.len() && i < defaults.len() {
                 // Non-editable bits are where mask is 0

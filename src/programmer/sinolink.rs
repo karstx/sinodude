@@ -826,8 +826,8 @@ impl SinoLink {
 /// The part's default code options as eight bytes, words 0 and 1.
 fn default_options(part: &Part) -> [u8; 8] {
     let mut options = [0u8; 8];
-    let n = part.default_code_options.len().min(8);
-    options[..n].copy_from_slice(&part.default_code_options[..n]);
+    let defaults = part.code_options.defaults();
+    options[..defaults.len()].copy_from_slice(defaults);
     options
 }
 
@@ -857,7 +857,7 @@ impl ChipView {
         if part.security.address == 0 {
             wc &= !0x10;
         }
-        if part.part_num_address != 0 {
+        if part.part_num_address.is_some() {
             wc &= !0x1_e400;
         }
         // Bit 16 is a licence setting that is not modelled here.
@@ -901,7 +901,7 @@ impl ChipView {
                 ..view
             };
         }
-        let mask_area = if part.iap == 1 && part.isp_size != 0 && !flash.is_multiple_of(0x10000) {
+        let mask_area = if part.iap && part.isp_size != 0 && !flash.is_multiple_of(0x10000) {
             flash.next_multiple_of(0x10000) - flash - part.isp_size
         } else {
             0
@@ -1236,7 +1236,7 @@ pub fn build_block(
     };
     b[E2_AREA] = u8::from(project.eeprom_area);
     b[CUSTOM_BLOCK] = part.custom_block.code();
-    b[RESET_PIN] = part.reset_pin;
+    b[RESET_PIN] = u8::from(part.reset_pin);
     b[USE_RESET_PIN] = u8::from(settings.use_reset_pin);
     b[CHIP_TYPE] = part.chip_type.code();
     // The integer JTAG ID reads 161B back as 161A.
@@ -1246,8 +1246,9 @@ pub fn build_block(
         part.jtag_id
     };
     b[JTAG_ID..JTAG_ID + 2].copy_from_slice(&jtag.to_le_bytes());
-    put32(&mut b, SECTOR_SIZE, (part.sector_size as u32) & 0xffff);
-    let sectors = chip.code_size.div_ceil(part.sector_size as u32);
+    let sector_size = part.sector_size.bytes() as u32;
+    put32(&mut b, SECTOR_SIZE, sector_size);
+    let sectors = chip.code_size.div_ceil(sector_size);
     put32(&mut b, SECTOR_COUNT, sectors);
     put32(&mut b, ISP_SIZE, chip.isp_size & 0xffff);
     put32(&mut b, E2_SIZE, chip.eeprom_size);
@@ -1261,7 +1262,7 @@ pub fn build_block(
     b[POWER_ON_TIME_LESS_2] = settings.power_on_time.wrapping_sub(2);
 
     if let Some((start, end)) = project.sectors {
-        let size = part.sector_size as u32;
+        let size = part.sector_size.bytes() as u32;
         for k in start / size..end.div_ceil(size) {
             let (base, bit) = if k < 256 {
                 (SECTORS_LOW, k)
@@ -1277,14 +1278,14 @@ pub fn build_block(
     }
     b[ERASE_DELAY] = part.erase_delay;
 
-    b[IAP] = part.iap;
+    b[IAP] = u8::from(part.iap);
     b[LINK] = match settings.link {
         Link::FourWire => 0,
         Link::SingleWire => 1,
     };
     put32(&mut b, CHIP_VERSION, part.chip_version & 0xffff);
-    if part.option_byte_count > 0 {
-        b[OPTION_BYTE_COUNT] = part.option_byte_count as u8;
+    {
+        b[OPTION_BYTE_COUNT] = part.code_options.count() as u8;
         b[OPTIONS..OPTIONS + 8].copy_from_slice(&options);
     }
     let sectors_per_unit = part.sectors_per_protect_bit() as u32;
@@ -1518,7 +1519,7 @@ impl SinoLinkProgrammer {
                 CUSTOM_FIELDS_REGION as u16,
             )
             .ok();
-        self.stored_option_word_1 = if self.part.option_byte_count > 4 {
+        self.stored_option_word_1 = if self.part.code_options.count() > 4 {
             self.link
                 .read(
                     self.chip.customer_block() + 0x100,
@@ -1578,7 +1579,7 @@ impl SinoLinkProgrammer {
     pub fn stored_code_options(&self) -> Option<Vec<u8>> {
         let custom = self.stored_custom.as_ref()?;
         let base = self.part.customer_id.address;
-        let count = self.part.option_byte_count;
+        let count = self.part.code_options.count();
         let off = (self.part.customer_option.address - base) as usize;
         let mut options = custom.get(off..off + count.min(4))?.to_vec();
         if count > 4 {
@@ -1777,7 +1778,7 @@ impl SinoLinkProgrammer {
     /// Option bytes 4..8 to leave on the part after a whole-chip erase: the ones given, else the
     /// ones it had when a write keeps its options, else the part's defaults.
     fn option_word_1(&self) -> Option<[u8; 4]> {
-        if self.part.option_byte_count <= 4 {
+        if self.part.code_options.count() <= 4 {
             return None;
         }
         let given = self
@@ -1853,7 +1854,7 @@ impl SinoLinkProgrammer {
     }
 
     pub fn erase_sectors(&mut self, start_addr: u32, end_addr: u32) -> Result<()> {
-        let size = self.part.sector_size as u32;
+        let size = self.part.sector_size.bytes() as u32;
         let first = start_addr / size * size;
         let count = end_addr.saturating_sub(first).div_ceil(size);
         eprintln!("Erasing {count} sector(s) of {size} bytes from {first:#x}");

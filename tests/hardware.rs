@@ -390,7 +390,7 @@ fn hardware() {
         "target: {} ({} KiB flash, {} B sectors, {} B EEPROM), files in {}",
         bench.part_name,
         part.flash_size / 1024,
-        part.sector_size,
+        part.sector_size.bytes(),
         part.eeprom_size,
         bench.dir.display()
     );
@@ -493,7 +493,7 @@ fn hardware() {
 
 fn core_checks(s: &mut Suite) {
     let size = s.code_size;
-    let sector = s.bench.part.sector_size;
+    let sector = s.bench.part.sector_size.bytes();
     let a = s.image(0x5eed_0001);
     let b = s.image(0x5eed_0002);
 
@@ -728,7 +728,7 @@ fn layout_checks(s: &mut Suite) {
         return;
     }
     let fixed = (4..8).find_map(|i| {
-        let bits = !part.code_option_mask[i];
+        let bits = !part.code_options.mask()[i];
         (bits != 0).then(|| (i, 1u8 << bits.trailing_zeros()))
     });
     if let Some((byte, bit)) = fixed {
@@ -903,7 +903,7 @@ fn protection_checks(s: &mut Suite) {
     let unprotected = other * group_size..((other + 1) * group_size).min(size);
     let a = s.image(0x5eed_0005);
     let b = s.image(0x5eed_0006);
-    let sector = part.sector_size;
+    let sector = part.sector_size.bytes();
 
     let unlocked_with = |bench: &Bench, blank: u8, extra: &[&str]| -> Result<(), String> {
         bench.must("erase", extra)?;
