@@ -7,6 +7,8 @@ pub use sinolink::*;
 pub struct Protection {
     pub read: Vec<bool>,
     pub write: Vec<bool>,
+    pub ssp_inhibit: Vec<bool>,
+    pub flags: u8,
     pub record: Vec<u8>,
 }
 
@@ -30,7 +32,10 @@ pub struct Project {
     pub sectors: Option<(u32, u32)>,
     pub read_protect: Vec<bool>,
     pub write_protect: Vec<bool>,
+    pub ssp_inhibit: Vec<bool>,
     pub new_password: Option<[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
+    /// Byte 0x10 of the protection record.
+    pub protection_flags: u8,
 }
 
 /// Backends surface their own error types as `Box<dyn Error>` so the CLI drives any of them
@@ -41,7 +46,10 @@ pub type ProgResult<T> = Result<T, Box<dyn std::error::Error>>;
 pub trait Programmer {
     fn set_unlock_key(&mut self, key: [u8; 8]);
     fn set_ignore_part_number(&mut self, ignore: bool);
+    fn set_allow_locked(&mut self, allow: bool);
     fn set_project(&mut self, project: Project);
+    /// The code options read from the target during init, all option bytes.
+    fn stored_code_options(&self) -> Option<Vec<u8>>;
     fn read_init(&mut self) -> ProgResult<()>;
     fn write_init(&mut self) -> ProgResult<()>;
     fn erase_init(&mut self) -> ProgResult<()>;
@@ -64,11 +72,18 @@ pub trait Programmer {
     ) -> ProgResult<()>;
     fn write_flash(&mut self, firmware: &[u8]) -> ProgResult<()>;
     fn write_flash_range(&mut self, firmware: &[u8], start: usize, end: usize) -> ProgResult<()>;
+    /// Unlock, write and read back the boot ROM. It only opens in the session of a whole-chip
+    /// erase mode 2, which is also the erase that clears it.
+    /// With `lock`, the boot ROM then refuses writes until the next such erase.
+    fn write_boot_rom(&mut self, addr: u32, data: &[u8], lock: bool) -> ProgResult<()>;
+    fn read_boot_rom_lock(&mut self) -> ProgResult<u8>;
     fn read_protection(&mut self) -> ProgResult<Protection>;
     fn apply_protection(
         &mut self,
         read: &[bool],
         write: &[bool],
+        ssp_inhibit: &[bool],
+        flags: u8,
         new_password: Option<&[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
     ) -> ProgResult<()>;
     fn finish(&mut self) -> ProgResult<()>;
@@ -84,8 +99,14 @@ macro_rules! impl_programmer {
             fn set_ignore_part_number(&mut self, ignore: bool) {
                 <$t>::set_ignore_part_number(self, ignore)
             }
+            fn set_allow_locked(&mut self, allow: bool) {
+                <$t>::set_allow_locked(self, allow)
+            }
             fn set_project(&mut self, project: Project) {
                 <$t>::set_project(self, project)
+            }
+            fn stored_code_options(&self) -> Option<Vec<u8>> {
+                <$t>::stored_code_options(self)
             }
             fn read_init(&mut self) -> ProgResult<()> {
                 Ok(<$t>::read_init(self)?)
@@ -147,6 +168,12 @@ macro_rules! impl_programmer {
             ) -> ProgResult<()> {
                 Ok(<$t>::write_flash_range(self, firmware, start, end)?)
             }
+            fn write_boot_rom(&mut self, addr: u32, data: &[u8], lock: bool) -> ProgResult<()> {
+                Ok(<$t>::write_boot_rom(self, addr, data, lock)?)
+            }
+            fn read_boot_rom_lock(&mut self) -> ProgResult<u8> {
+                Ok(<$t>::read_boot_rom_lock(self)?)
+            }
             fn read_protection(&mut self) -> ProgResult<Protection> {
                 Ok(<$t>::read_protection(self)?)
             }
@@ -154,9 +181,18 @@ macro_rules! impl_programmer {
                 &mut self,
                 read: &[bool],
                 write: &[bool],
+                ssp_inhibit: &[bool],
+                flags: u8,
                 new_password: Option<&[u8; crate::parts::PROTECTION_PASSWORD_LEN]>,
             ) -> ProgResult<()> {
-                Ok(<$t>::apply_protection(self, read, write, new_password)?)
+                Ok(<$t>::apply_protection(
+                    self,
+                    read,
+                    write,
+                    ssp_inhibit,
+                    flags,
+                    new_password,
+                )?)
             }
             fn finish(&mut self) -> ProgResult<()> {
                 Ok(<$t>::finish(self)?)

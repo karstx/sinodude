@@ -1,31 +1,34 @@
 // Auto-generated from GPT file for SH86313
 
-use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};
+use super::{
+    AddressField, ChipType, CodeOptions, CustomBlock, OptionInfo, Options, Part, SectorSize,
+    SecurityLevel, SecurityRecordFormat, Voltage,
+};
 use hex_literal::hex;
 use indexmap::IndexMap;
 
 pub const PART: Part = Part {
     part_number: hex!("86f3130f00"),
-    chip_type: 0x02,
-    custom_block: 0x02,
-    product_block: 0x01,
+    chip_type: ChipType::Type2,
+    custom_block: CustomBlock::Info0800,
     flash_size: 65536,
     eeprom_size: 2048,
-    default_code_options: &hex!("00000000"),
-    code_option_mask: &hex!("ffffffff"),
+    code_options: CodeOptions::Four {
+        defaults: hex!("00000000"),
+        mask: hex!("ffffffff"),
+    },
     jtag_id: 0x0000,
-    sector_size: 1024,
-    option_byte_count: 4,
-    security_level: 2,
-    bank_type: 0,
-    reset_pin: 0,
+    sector_size: SectorSize::S1024,
+    security_level: SecurityLevel::Level2,
+    bank_type: false,
+    reset_pin: false,
     erase_delay: 0,
     frequency_division: 0,
     writer_capacity: 0x4d7ff,
-    iap: 1,
+    iap: true,
     isp_size: 1024,
     chip_version: 0,
-    part_num_address: 0x0,
+    part_num_address: None,
     customer_id: AddressField { address: 0x0800 },
     operation_number: AddressField { address: 0x0804 },
     customer_option: AddressField { address: 0x0806 },

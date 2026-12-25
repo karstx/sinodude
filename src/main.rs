@@ -43,6 +43,14 @@ fn parse_addr(s: &str) -> Result<usize, Box<dyn std::error::Error>> {
     }
 }
 
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 fn parse_group_spec(
     spec: Option<&str>,
     groups: usize,
@@ -135,7 +143,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -176,7 +184,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -191,6 +199,11 @@ fn cli() -> Command {
                     arg!(--customer_option <CUSTOMER_OPTION> "Customer option (hex string)")
                         .required(false),
                 )
+                .arg(
+                    arg!(--boot_rom <FILE> "Also write the part's boot ROM (where it has one) from this Intel HEX file, with the data at the boot ROM's addresses. Erases with mode 2, which clears the old boot ROM; sinodude cannot read a boot ROM back afterwards, so it cannot back one up")
+                        .required(false),
+                )
+                .arg(arg!(--boot_rom_lock "With --boot_rom: lock the boot ROM once written, so it refuses writes until the next mode 2 erase"))
                 .arg(
                     arg!(--security <SECURITY> "Security bits (hex string)")
                         .required(false),
@@ -246,7 +259,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -300,7 +313,7 @@ fn cli() -> Command {
                 )
                 .args(sinolink_args())
                 .arg(
-                    arg!(--key <KEY> "Customer password for a protected part (6 bytes hex)")
+                    arg!(--key <KEY> "Password of a password-protected part (6 bytes hex)")
                         .required(false),
                 )
                 .arg(
@@ -313,11 +326,19 @@ fn cli() -> Command {
                         .required(false),
                 )
                 .arg(
-                    arg!(--write_protect <GROUPS> "Write-protect these groups: \"all\", or a list like 1,2,5-6,13")
+                    arg!(--write_protect <GROUPS> "Write-protect these groups: \"all\", or a list like 1,2,5-6,13. What the programmer can still do then depends on the part (some hide their identity entirely); a mass erase clears it")
                         .required(false),
                 )
                 .arg(
-                    arg!(--password <PASSWORD> "Set the customer password (6 bytes hex); unlock later with --key <password>")
+                    arg!(--ultra_security "Make a programmer's reads of the whole code flash return garbage. A mass erase clears it")
+                        .required(false),
+                )
+                .arg(
+                    arg!(--ssp_inhibit [GROUPS] "Stop the application from programming or erasing flash by itself. Some parts take it for the whole part, without a value; others per group, like --read_protect; some do not have it. A mass erase clears it")
+                        .required(false),
+                )
+                .arg(
+                    arg!(--password <PASSWORD> "Set a password (6 bytes hex), on parts that have one. On most of them every operation, mass erase included, then needs --key with the password, and a lost password cannot be recovered")
                         .required(false),
                 ),
         )
@@ -561,7 +582,7 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                 .transpose()?;
 
             // Parse and validate address range before connecting
-            let sector_size = part.sector_size;
+            let sector_size = part.sector_size.bytes();
             let start_addr = sub_matches
                 .get_one::<String>("start_addr")
                 .map(|s| parse_addr(s))
@@ -663,6 +684,73 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
             });
             programmer.write_init()?;
 
+            // Checked before anything is erased, against the options this write leaves in place.
+            let stored_options = programmer.stored_code_options().unwrap_or_default();
+            let mut options = stored_options.clone();
+            if let Some(given) = &customer_option {
+                if options.len() < given.len() {
+                    options.resize(given.len(), 0);
+                }
+                options[..given.len()].copy_from_slice(given);
+            }
+            let boot_size = |o: &[u8]| part.option_area_sizes(o).map_or(0, |(isp, _)| isp);
+            if boot_size(&options) != 0 && boot_size(&options) != boot_size(&stored_options) {
+                return Err(format!(
+                    "these code options reserve a {} byte boot (ISP) area on {}, which sinodude cannot program",
+                    boot_size(&options),
+                    part_name
+                )
+                .into());
+            }
+            if let Some((byte, bits, want)) = customer_option
+                .as_deref()
+                .and_then(|given| part.fixed_option_bits_changed(given))
+            {
+                return Err(format!(
+                    "code option byte {} must have {:#04x} in its bits {:#04x}, which {} fixes",
+                    byte, want, bits, part_name
+                )
+                .into());
+            }
+            let boot_rom_lock = sub_matches.get_flag("boot_rom_lock");
+            let boot_rom = match sub_matches.get_one::<String>("boot_rom") {
+                Some(file) => {
+                    let range = part
+                        .boot_rom()
+                        .ok_or_else(|| format!("{} has no boot ROM", part_name))?;
+                    if firmware.is_none() {
+                        return Err("--boot_rom needs --flash".into());
+                    }
+                    if start_addr.is_some() || end_addr.is_some() {
+                        return Err("--boot_rom needs a whole-chip write".into());
+                    }
+                    let (start, end) = (range.start as usize, range.end as usize);
+                    let mut image = from_ihex(&fs::read_to_string(file)?, end)?;
+                    image.resize(end, 0);
+                    if image[..start].iter().any(|&b| b != 0) {
+                        return Err(format!(
+                            "{} has data below the boot ROM at {:#x}",
+                            file, start
+                        )
+                        .into());
+                    }
+                    Some((range.start, image[start..].to_vec()))
+                }
+                None if boot_rom_lock => return Err("--boot_rom_lock needs --boot_rom".into()),
+                None => None,
+            };
+            let flash_range = match &firmware {
+                Some(firmware) => {
+                    let start = start_addr.unwrap_or(0).min(firmware.len());
+                    let end = end_addr.unwrap_or(firmware.len()).min(firmware.len());
+                    let mut image = firmware.clone();
+                    image[..start].fill(0);
+                    image[end..].fill(0);
+                    start..part.flash_layout(&options).writable_len(&image)?.min(end)
+                }
+                None => 0..0,
+            };
+
             // Flash goes first: its mass erase may take the EEPROM with it.
             if let Some(firmware) = &firmware {
                 // Use sector-based erase for partial writes, mass erase for full writes
@@ -678,34 +766,36 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     (None, None) => match sub_matches.get_one::<String>("erase_mode") {
                         Some(m) => programmer.mass_erase_with_mode(m.parse::<u8>()?)?,
+                        None if boot_rom.is_some() => programmer.mass_erase_with_mode(2)?,
                         None => programmer.mass_erase()?,
                     },
                 }
+                if let Some((addr, data)) = &boot_rom {
+                    programmer.write_boot_rom(*addr, data, boot_rom_lock)?;
+                }
 
-                // Write all custom fields in one transaction (use stored values as defaults)
-                programmer.write_custom_fields(
-                    customer_id.as_ref(),
-                    operation_number.as_ref(),
-                    customer_option.as_deref(),
-                    security.as_deref(),
-                    serial_number.as_ref(),
-                    true, // use_stored_defaults
-                )?;
+                let partial = start_addr.is_some() || end_addr.is_some();
+                let fields_given = customer_id.is_some()
+                    || operation_number.is_some()
+                    || customer_option.is_some()
+                    || security.is_some()
+                    || serial_number.is_some();
+                // Sector erase keeps the custom fields; rewriting them on a protected part can fail after the sectors are gone.
+                if !partial || fields_given {
+                    programmer.write_custom_fields(
+                        customer_id.as_ref(),
+                        operation_number.as_ref(),
+                        customer_option.as_deref(),
+                        security.as_deref(),
+                        serial_number.as_ref(),
+                        true,
+                    )?;
+                }
 
-                // Use range write for partial writes, full write otherwise
-                match (start_addr, end_addr) {
-                    (Some(start), Some(end)) => {
-                        programmer.write_flash_range(firmware, start, end)?;
-                    }
-                    (Some(start), None) => {
-                        programmer.write_flash_range(firmware, start, firmware.len())?;
-                    }
-                    (None, Some(end)) => {
-                        programmer.write_flash_range(firmware, 0, end)?;
-                    }
-                    (None, None) => {
-                        programmer.write_flash(firmware)?;
-                    }
+                if flash_range == (0..part.flash_size.min(firmware.len())) {
+                    programmer.write_flash(firmware)?;
+                } else if !flash_range.is_empty() {
+                    programmer.write_flash_range(firmware, flash_range.start, flash_range.end)?;
                 }
             }
 
@@ -743,17 +833,60 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     ),
                     None => None,
                 };
-            let applying = read_spec.is_some() || write_spec.is_some() || new_password.is_some();
+            if new_password.is_some() && !part.security_level.has_password() {
+                return Err(format!("{} has no customer password", part_name).into());
+            }
+            let mut flags = 0;
+            if sub_matches.get_flag("ultra_security") {
+                flags |= PROTECTION_FLAG_ULTRA_SECURITY;
+            }
+            let ssp_spec = sub_matches.get_one::<String>("ssp_inhibit");
+            let ssp_given = sub_matches.contains_id("ssp_inhibit")
+                && sub_matches.value_source("ssp_inhibit")
+                    == Some(clap::parser::ValueSource::CommandLine);
+            let mut ssp = vec![false; groups];
+            if ssp_given {
+                match (part.ssp_inhibit(), ssp_spec) {
+                    (SspInhibit::Flag, None) => flags |= PROTECTION_FLAG_SSP_INHIBIT,
+                    (SspInhibit::Flag, Some(_)) => {
+                        return Err(format!(
+                            "{} takes --ssp_inhibit for the whole part, without groups",
+                            part_name
+                        )
+                        .into())
+                    }
+                    (SspInhibit::PerGroup, Some(spec)) => {
+                        ssp = parse_group_spec(Some(spec.as_str()), groups)?
+                    }
+                    (SspInhibit::PerGroup, None) => {
+                        return Err(format!(
+                            "{} takes --ssp_inhibit per group: \"all\", or a list like 1,2,5-6",
+                            part_name
+                        )
+                        .into())
+                    }
+                    (SspInhibit::None, _) => {
+                        return Err(format!("{} has no SSP inhibit setting", part_name).into())
+                    }
+                }
+            }
+            let applying = read_spec.is_some()
+                || write_spec.is_some()
+                || new_password.is_some()
+                || flags != 0
+                || ssp_given;
             programmer.set_project(Project {
                 security: applying,
                 read_protect: parse_group_spec(read_spec.map(|s| s.as_str()), groups)?,
                 write_protect: parse_group_spec(write_spec.map(|s| s.as_str()), groups)?,
+                ssp_inhibit: ssp.clone(),
                 new_password,
+                protection_flags: flags,
                 ..Project::default()
             });
             programmer.read_init()?;
 
-            if read_spec.is_none() && write_spec.is_none() && new_password.is_none() {
+            if !applying {
                 let prot = programmer.read_protection()?;
                 println!(
                     "Protection: {} group(s) of {:#x} bytes ({} sector(s) per bit)",
@@ -764,20 +897,39 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Record: {}", hex_string(&prot.record));
                 let mut any = false;
                 for g in 0..groups {
-                    if prot.read[g] || prot.write[g] {
+                    if prot.read[g] || prot.write[g] || prot.ssp_inhibit[g] {
                         any = true;
                         println!(
-                            "  group {:<2} {:#06x}-{:#06x}  {}{}",
+                            "  group {:<2} {:#06x}-{:#06x}  {}{}{}",
                             g,
                             g * group_size,
                             (g + 1) * group_size - 1,
                             if prot.read[g] { "read " } else { "" },
-                            if prot.write[g] { "write" } else { "" },
+                            if prot.write[g] { "write " } else { "" },
+                            if prot.ssp_inhibit[g] { "ssp" } else { "" },
                         );
                     }
                 }
                 if !any {
                     println!("  (unprotected)");
+                }
+                println!(
+                    "Ultra security: {}",
+                    on_off(prot.flags & PROTECTION_FLAG_ULTRA_SECURITY != 0)
+                );
+                if part.ssp_inhibit() == SspInhibit::Flag {
+                    println!(
+                        "SSP inhibit: {}",
+                        on_off(prot.flags & PROTECTION_FLAG_SSP_INHIBIT != 0)
+                    );
+                }
+                if part.boot_rom().is_some() {
+                    let lock = programmer.read_boot_rom_lock()?;
+                    println!(
+                        "Boot ROM: {} (lock byte {:02x})",
+                        if lock == 0 { "unlocked" } else { "locked" },
+                        lock
+                    );
                 }
             } else {
                 let read = parse_group_spec(read_spec.map(|s| s.as_str()), groups)?;
@@ -792,7 +944,7 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("Setting a customer password.");
                 }
                 eprintln!("This cannot be undone without a full mass erase.");
-                programmer.apply_protection(&read, &write, new_password.as_ref())?;
+                programmer.apply_protection(&read, &write, &ssp, flags, new_password.as_ref())?;
                 eprintln!("Protection applied.");
             }
 
@@ -810,7 +962,7 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Parse and validate address range before connecting
-            let sector_size = part.sector_size;
+            let sector_size = part.sector_size.bytes();
             let start_addr = sub_matches
                 .get_one::<String>("start_addr")
                 .map(|s| parse_addr(s))
@@ -845,6 +997,8 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
             }
             programmer.set_ignore_part_number(sub_matches.get_flag("ignore_part_number"));
             let eeprom_only = sub_matches.get_flag("eeprom");
+            // A mass erase is the only way back from some protection states, so it runs even when the part hides its identity.
+            programmer.set_allow_locked(!eeprom_only && start_addr.is_none() && end_addr.is_none());
             programmer.set_project(Project {
                 erase: true,
                 eeprom_area: eeprom_only,

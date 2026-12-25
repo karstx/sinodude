@@ -1,31 +1,34 @@
 // Auto-generated from GPT file for SH79F6470
 
-use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};
+use super::{
+    AddressField, ChipType, CodeOptions, CustomBlock, OptionInfo, Options, Part, SectorSize,
+    SecurityLevel, SecurityRecordFormat, Voltage,
+};
 use hex_literal::hex;
 use indexmap::IndexMap;
 
 pub const PART: Part = Part {
     part_number: hex!("79f6470000"),
-    chip_type: 0x02,
-    custom_block: 0x03,
-    product_block: 0x01,
+    chip_type: ChipType::Type2,
+    custom_block: CustomBlock::Info1000,
     flash_size: 65536,
     eeprom_size: 2048,
-    default_code_options: &hex!("0020038c"),
-    code_option_mask: &hex!("f8e8cf1f"),
+    code_options: CodeOptions::Four {
+        defaults: hex!("0020038c"),
+        mask: hex!("f8e8cf1f"),
+    },
     jtag_id: 0x6161,
-    sector_size: 1024,
-    option_byte_count: 4,
-    security_level: 3,
-    bank_type: 1,
-    reset_pin: 0,
+    sector_size: SectorSize::S1024,
+    security_level: SecurityLevel::Level3,
+    bank_type: true,
+    reset_pin: false,
     erase_delay: 0,
     frequency_division: 0,
     writer_capacity: 0x4d7ff,
-    iap: 0,
+    iap: false,
     isp_size: 0,
     chip_version: 0,
-    part_num_address: 0x0,
+    part_num_address: None,
     customer_id: AddressField { address: 0x1000 },
     operation_number: AddressField { address: 0x1004 },
     customer_option: AddressField { address: 0x1006 },

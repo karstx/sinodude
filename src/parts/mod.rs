@@ -7,10 +7,26 @@ pub fn hex_string(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// How a part stops its application from programming or erasing flash by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SspInhibit {
+    None,
+    /// One flag for the whole part.
+    Flag,
+    /// One bit per protection group.
+    PerGroup,
+}
+
 pub const MAX_PROTECT_GROUPS: usize = 32;
 
 pub const PROTECTION_BITMAP_LEN: usize = 0x10;
 pub const PROTECTION_FLAG_OFFSET: usize = 0x10;
+/// Makes a programmer's reads of the whole code flash return garbage.
+pub const PROTECTION_FLAG_ULTRA_SECURITY: u8 = 0x03;
+/// Stops the application from programming or erasing flash by itself.
+pub const PROTECTION_FLAG_SSP_INHIBIT: u8 = 0x30;
+/// Boot ROM lock byte value that refuses boot ROM writes.
+pub const BOOT_ROM_LOCKED: u8 = 0x03;
 pub const PROTECTION_PASSWORD_OFFSET: usize = 0x11;
 pub const PROTECTION_PASSWORD_LEN: usize = 6;
 
@@ -43,52 +59,10 @@ pub mod jym0564;
 pub mod mcf8014;
 pub mod md001;
 pub mod mf1101h;
-pub mod msh32f01;
 pub mod ps2024;
 pub mod qf9408;
-pub mod sh30f9010;
-pub mod sh30f9011;
-pub mod sh30f9013;
-pub mod sh30f9014;
-pub mod sh30f9020;
-pub mod sh30f9021;
-pub mod sh30f9025;
-pub mod sh30f9071;
-pub mod sh30f9072;
-pub mod sh30f9073;
-pub mod sh30f9074;
-pub mod sh30f9082;
-pub mod sh30f9810;
-pub mod sh30f9820;
-pub mod sh30f9821;
-pub mod sh30f9822;
-pub mod sh30f9823;
-pub mod sh30f9871;
-pub mod sh30f9872;
-pub mod sh32f205;
-pub mod sh32f2053;
-pub mod sh32f2601;
-pub mod sh32f284;
-pub mod sh32f9001;
-pub mod sh32f9002;
-pub mod sh32f9061;
-pub mod sh32f9062;
-pub mod sh32f9801;
-pub mod sh32f9803;
-pub mod sh32f9861;
-pub mod sh32f9b00;
-pub mod sh33f2053;
-pub mod sh33f2054;
-pub mod sh33f2056;
-pub mod sh33f2057;
-pub mod sh33f2063;
-pub mod sh33f2801;
-pub mod sh33f2802;
-pub mod sh33f2811;
-pub mod sh33f2821;
 pub mod sh366002;
 pub mod sh366006;
-pub mod sh39a325;
 pub mod sh39f003;
 pub mod sh39f003a;
 pub mod sh39f004;
@@ -102,20 +76,15 @@ pub mod sh39f325c;
 pub mod sh39f3510;
 pub mod sh39f5005;
 pub mod sh39f5007;
-pub mod sh4223a;
-pub mod sh4225;
 pub mod sh68f091;
 pub mod sh68f093;
 pub mod sh68f093c;
 pub mod sh68f097;
 pub mod sh68f097b;
 pub mod sh68f097w;
-pub mod sh68f099a;
 pub mod sh68f1000;
 pub mod sh68f1001;
 pub mod sh68f1002;
-pub mod sh68f1010;
-pub mod sh68f1050;
 pub mod sh68f83;
 pub mod sh68f86;
 pub mod sh68f88;
@@ -129,10 +98,6 @@ pub mod sh68f902a;
 pub mod sh68f903a;
 pub mod sh68f90a;
 pub mod sh68f91;
-pub mod sh77p1651;
-pub mod sh77p1652;
-pub mod sh79e02;
-pub mod sh79e021;
 pub mod sh79f081;
 pub mod sh79f0819;
 pub mod sh79f0819a;
@@ -355,12 +320,7 @@ pub mod sh86f7066;
 pub mod sh86f7066w;
 pub mod sh86f7086;
 pub mod sh86f7088;
-pub mod sh87f8801;
-pub mod sh87f8805;
-pub mod sh87f8810;
-pub mod sh87f8815;
 pub mod sh87f8941;
-pub mod sh87f8962;
 pub mod sh88f2049;
 pub mod sh88f2051;
 pub mod sh88f2051a;
@@ -523,22 +483,141 @@ pub fn format_parsed_options(parsed: &[ParsedOption]) -> String {
     output
 }
 
+/// The programming protocol a part speaks, numbered as in the vendor's part files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChipType {
+    Type0 = 0,
+    Type2 = 2,
+    Type4 = 4,
+    Type7 = 7,
+}
+
+impl ChipType {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Where a part keeps its customer fields, code options and protection record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CustomBlock {
+    /// In code flash, at the addresses the part gives.
+    Code = 0,
+    /// In the last 64 bytes of code flash.
+    CodeEnd = 1,
+    /// In the information block, from 0x0800.
+    Info0800 = 2,
+    /// In the information block, from 0x1000.
+    Info1000 = 3,
+    /// In the information block, from 0x2000.
+    Info2000 = 4,
+}
+
+impl CustomBlock {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Which protection features a part has and how its protection record is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SecurityLevel {
+    Level0 = 0,
+    Level1 = 1,
+    Level2 = 2,
+    Level3 = 3,
+    Level4 = 4,
+    Level5 = 5,
+}
+
+impl SecurityLevel {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn has_password(self) -> bool {
+        match self {
+            Self::Level0 | Self::Level1 => false,
+            Self::Level2 | Self::Level3 | Self::Level4 | Self::Level5 => true,
+        }
+    }
+}
+
+/// The size of one erasable sector of code flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectorSize {
+    S512,
+    S1024,
+    S2048,
+}
+
+impl SectorSize {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::S512 => 512,
+            Self::S1024 => 1024,
+            Self::S2048 => 2048,
+        }
+    }
+}
+
+/// A part's code option bytes: the values a blank part gets, and which bits the user may change
+/// (mask bit 1). Parts with eight bytes keep the upper four apart from the first four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeOptions {
+    Four { defaults: [u8; 4], mask: [u8; 4] },
+    Eight { defaults: [u8; 8], mask: [u8; 8] },
+}
+
+impl CodeOptions {
+    pub const fn count(&self) -> usize {
+        match self {
+            Self::Four { .. } => 4,
+            Self::Eight { .. } => 8,
+        }
+    }
+
+    pub fn defaults(&self) -> &[u8] {
+        match self {
+            Self::Four { defaults, .. } => defaults,
+            Self::Eight { defaults, .. } => defaults,
+        }
+    }
+
+    pub fn mask(&self) -> &[u8] {
+        match self {
+            Self::Four { mask, .. } => mask,
+            Self::Eight { mask, .. } => mask,
+        }
+    }
+
+    /// The fixed bits of the upper four bytes, on parts that have them.
+    pub fn upper_fixed(&self) -> Option<[u8; 4]> {
+        match self {
+            Self::Four { .. } => None,
+            Self::Eight { defaults, mask } => {
+                Some(std::array::from_fn(|i| defaults[4 + i] & !mask[4 + i]))
+            }
+        }
+    }
+}
+
 pub struct Part {
     pub part_number: [u8; 5],
-    pub chip_type: u8,
-    pub custom_block: u8,
-    pub product_block: u8,
+    pub chip_type: ChipType,
+    pub custom_block: CustomBlock,
     pub flash_size: usize,
     pub eeprom_size: usize,
-    pub default_code_options: &'static [u8],
-    pub code_option_mask: &'static [u8],
+    pub code_options: CodeOptions,
     pub jtag_id: u16,
-    pub sector_size: usize,
-    pub option_byte_count: usize,
-    pub security_level: u8,
-    pub bank_type: u8,
+    pub sector_size: SectorSize,
+    pub security_level: SecurityLevel,
+    pub bank_type: bool,
     /// `.gpt` RESETPIN: the reset line level the programmer holds during entry.
-    pub reset_pin: u8,
+    pub reset_pin: bool,
     /// `.gpt` EraseDelay, in 10 ms units; 0 means the programmer's own 300 ms.
     pub erase_delay: u8,
     /// `.gpt` Frequency_Division: overrides the single-wire speed the programmer negotiates.
@@ -546,13 +625,13 @@ pub struct Part {
     /// `.gpt` WriterCapacity: the feature bits ProWriter gates its options on.
     pub writer_capacity: u32,
     /// `.gpt` IAP: the part can reserve a boot (ISP) area.
-    pub iap: u8,
+    pub iap: bool,
     /// `.gpt` ISPSIZE in bytes, before any option-byte rewrite.
     pub isp_size: u32,
     /// `.gpt` ChipVersion.
     pub chip_version: u32,
     /// `.gpt` PartNumAddress.
-    pub part_num_address: u32,
+    pub part_num_address: Option<u32>,
     pub customer_id: AddressField,
     pub operation_number: AddressField,
     pub customer_option: AddressField,
@@ -578,11 +657,63 @@ impl SecurityRecordFormat {
     }
 }
 
+/// Code runs from 0 to `code_end`, the data EEPROM hole from there to `boot_start`, and the boot
+/// (ISP) area from there to `flash_size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashLayout {
+    pub code_end: usize,
+    pub boot_start: usize,
+    pub flash_size: usize,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum FlashLayoutError {
+    #[error("The image has data at {addr:#x}, but flash from {start:#x} to {end:#x} is reserved for the data EEPROM by the code options")]
+    EepromHole {
+        addr: usize,
+        start: usize,
+        end: usize,
+    },
+    #[error("The image has data at {addr:#x}, in the boot (ISP) area that the code options reserve from {start:#x}; sinodude cannot write it on this part")]
+    BootArea { addr: usize, start: usize },
+}
+
+impl FlashLayout {
+    /// How much of `image` to program, or the first byte of it that has nowhere to go. Blank
+    /// (0x00 or 0xff) data over a reserved area is left out.
+    pub fn writable_len(&self, image: &[u8]) -> Result<usize, FlashLayoutError> {
+        let len = image.len().min(self.flash_size);
+        let data_at = |range: std::ops::Range<usize>| {
+            let range = range.start.min(len)..range.end.min(len);
+            image[range.clone()]
+                .iter()
+                .position(|&b| b != 0x00 && b != 0xff)
+                .map(|offset| range.start + offset)
+        };
+        if let Some(addr) = data_at(self.code_end..self.boot_start) {
+            return Err(FlashLayoutError::EepromHole {
+                addr,
+                start: self.code_end,
+                end: self.boot_start,
+            });
+        }
+        if let Some(addr) = data_at(self.boot_start..self.flash_size) {
+            return Err(FlashLayoutError::BootArea {
+                addr,
+                start: self.boot_start,
+            });
+        }
+        Ok(self.code_end.min(len))
+    }
+}
+
 impl Part {
     /// Returns true if options are stored in flash memory.
-    /// custom_block values 2, 3, 4 are NOT in flash; all others ARE in flash.
     pub fn options_in_flash(&self) -> bool {
-        !matches!(self.custom_block, 2..=4)
+        match self.custom_block {
+            CustomBlock::Code | CustomBlock::CodeEnd => true,
+            CustomBlock::Info0800 | CustomBlock::Info1000 | CustomBlock::Info2000 => false,
+        }
     }
 
     /// Returns the region for reading options.
@@ -594,25 +725,98 @@ impl Part {
         }
     }
 
+    /// Where the boot ROM of a part that has one sits in the information block. It is a memory of
+    /// its own: the code flash at the same addresses is ordinary flash.
+    pub fn boot_rom(&self) -> Option<std::ops::Range<u32>> {
+        if !self.iap || self.isp_size == 0 {
+            return None;
+        }
+        let top = (self.flash_size as u32).next_multiple_of(0x10000);
+        Some(top - self.isp_size..top)
+    }
+
+    /// The information block byte that locks the boot ROM. A whole-chip erase mode 2 leaves it
+    /// locked; writing 0 in the same session opens the boot ROM for writing and reading.
+    /// Where the part keeps its SSP inhibit setting, if it has one.
+    pub fn ssp_inhibit(&self) -> SspInhibit {
+        match self.security_level {
+            SecurityLevel::Level0 | SecurityLevel::Level1 | SecurityLevel::Level2 => {
+                SspInhibit::None
+            }
+            SecurityLevel::Level3 | SecurityLevel::Level5 => SspInhibit::Flag,
+            SecurityLevel::Level4 => SspInhibit::PerGroup,
+        }
+    }
+
+    pub fn boot_rom_lock_addr(&self) -> u32 {
+        self.customer_id.address + 0x100
+    }
+
+    /// The boot (ISP) and data EEPROM sizes a ChipType 7 part takes from option byte 7, in bytes.
+    pub fn option_area_sizes(&self, options: &[u8]) -> Option<(usize, usize)> {
+        if self.chip_type != ChipType::Type7 || self.jtag_id == 0x3213 || options.len() < 8 {
+            return None;
+        }
+        let size = |nibble: u8, unit: usize| match nibble {
+            0..=8 => usize::from(8 - nibble) * unit,
+            _ => 0,
+        };
+        Some((size(options[7] >> 4, 0x400), size(options[7] & 0x0f, 0x200)))
+    }
+
+    /// Where code can go in flash. ChipType 7 parts take a boot (ISP) area off the top of the flash
+    /// address space and a data EEPROM hole below it, both sized by option byte 7.
+    /// Flash the code may use. Parts with custom block 1 keep their option fields in the last 64
+    /// bytes of flash.
+    pub fn code_size(&self) -> usize {
+        if self.custom_block == CustomBlock::CodeEnd {
+            self.flash_size - 0x40
+        } else {
+            self.flash_size
+        }
+    }
+
+    pub fn flash_layout(&self, options: &[u8]) -> FlashLayout {
+        let all = FlashLayout {
+            code_end: self.code_size(),
+            boot_start: self.code_size(),
+            flash_size: self.code_size(),
+        };
+        let Some((isp, eeprom)) = self.option_area_sizes(options) else {
+            return all;
+        };
+        let cap: usize = if self.flash_size > 0x10000 {
+            0x20000
+        } else if self.flash_size > 0x8000 {
+            0x10000
+        } else {
+            0x8000
+        };
+        FlashLayout {
+            code_end: self.flash_size.min(cap.saturating_sub(eeprom + isp)),
+            boot_start: self.flash_size.min(cap.saturating_sub(isp)),
+            ..all
+        }
+    }
+
     /// Returns the security region length for this part.
     pub fn sectors_per_protect_bit(&self) -> usize {
-        if self.security_level == 3 {
+        if self.security_level == SecurityLevel::Level3 {
             return 4;
         }
         match self.chip_type {
-            0 | 1 => 1,
-            2 => 2,
-            7 => 8,
-            _ => 2,
+            ChipType::Type0 => 1,
+            ChipType::Type2 | ChipType::Type4 => 2,
+            ChipType::Type7 => 8,
         }
     }
 
     pub fn protect_group_size(&self) -> usize {
-        self.sector_size * self.sectors_per_protect_bit()
+        self.sector_size.bytes() * self.sectors_per_protect_bit()
     }
 
     pub fn protect_group_count(&self) -> usize {
-        let sectors = self.flash_size.div_ceil(self.sector_size);
+        let sectors = self.flash_size.div_ceil(self.sector_size.bytes());
         sectors
             .div_ceil(self.sectors_per_protect_bit())
             .min(MAX_PROTECT_GROUPS)
@@ -623,7 +827,7 @@ impl Part {
     /// everything past group 31 unprotected.
     pub fn protection_exceeds_record(&self) -> bool {
         self.flash_size
-            .div_ceil(self.sector_size)
+            .div_ceil(self.sector_size.bytes())
             .div_ceil(self.sectors_per_protect_bit())
             > MAX_PROTECT_GROUPS
     }
@@ -632,6 +836,8 @@ impl Part {
         &self,
         read_protect: &[bool],
         write_protect: &[bool],
+        ssp_inhibit: &[bool],
+        flags: u8,
         password: &[u8; 6],
     ) -> Vec<u8> {
         let mut record = vec![0u8; PROTECTION_RECORD_LEN];
@@ -645,28 +851,34 @@ impl Part {
                 nibble |= 0b0011;
             }
             if w {
-                nibble |= if self.security_level == 4 {
+                nibble |= if self.security_level == SecurityLevel::Level4 {
                     0b1000
                 } else {
                     0b1100
                 };
             }
+            if self.ssp_inhibit() == SspInhibit::PerGroup
+                && ssp_inhibit.get(group).copied().unwrap_or(false)
+            {
+                nibble |= 0b0100;
+            }
             let bit = group * 4;
             record[bit / 8] |= nibble << (bit % 8);
         }
 
-        let any_write = write_protect.iter().take(groups).any(|&b| b);
-        record[PROTECTION_FLAG_OFFSET] = if any_write { 0x33 } else { 0x00 };
+        record[PROTECTION_FLAG_OFFSET] = flags;
         record[PROTECTION_PASSWORD_OFFSET..PROTECTION_PASSWORD_OFFSET + PROTECTION_PASSWORD_LEN]
             .copy_from_slice(password);
 
         record
     }
 
-    pub fn decode_protection_record(&self, record: &[u8]) -> (Vec<bool>, Vec<bool>) {
+    /// Read protection, write protection and SSP inhibit, per group.
+    pub fn decode_protection_record(&self, record: &[u8]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
         let groups = self.protect_group_count();
         let mut read_protect = vec![false; groups];
         let mut write_protect = vec![false; groups];
+        let mut ssp_inhibit = vec![false; groups];
 
         for group in 0..groups {
             let bit = group * 4;
@@ -675,14 +887,15 @@ impl Part {
             };
             let nibble = (byte >> (bit % 8)) & 0x0f;
             read_protect[group] = nibble & 0b0001 != 0;
-            write_protect[group] = if self.security_level == 4 {
+            write_protect[group] = if self.security_level == SecurityLevel::Level4 {
                 nibble & 0b1000 != 0
             } else {
                 nibble & 0b0100 != 0
             };
+            ssp_inhibit[group] = self.ssp_inhibit() == SspInhibit::PerGroup && nibble & 0b0100 != 0;
         }
 
-        (read_protect, write_protect)
+        (read_protect, write_protect, ssp_inhibit)
     }
 
     pub fn security_length(&self) -> usize {
@@ -697,24 +910,21 @@ impl Part {
 
     /// Returns the non-editable default bits for the upper code options (bytes 4+).
     /// Returns None if option_byte_count <= 4.
+    /// The first upper option byte of `options` that differs from the part's fixed bits, with
+    /// those bits and the value they must have. The fixed bits of the upper bytes are written
+    /// right after a mass erase, so a different value cannot be programmed.
+    pub fn fixed_option_bits_changed(&self, options: &[u8]) -> Option<(usize, u8, u8)> {
+        let fixed = self.code_options.upper_fixed()?;
+        let mask = self.code_options.mask();
+        (4..options.len().min(8)).find_map(|i| {
+            let bits = !mask[i];
+            let want = fixed[i - 4];
+            (options[i] & bits != want).then_some((i, bits, want))
+        })
+    }
+
     pub fn upper_code_option_defaults(&self) -> Option<Vec<u8>> {
-        if self.option_byte_count <= 4 {
-            return None;
-        }
-
-        let upper_len = self.option_byte_count - 4;
-        let mut upper = vec![0u8; upper_len];
-
-        // For each byte, use non-editable bits from defaults (mask 0 = not editable)
-        for (i, byte) in upper.iter_mut().enumerate() {
-            let idx = 4 + i;
-            if idx < self.default_code_options.len() && idx < self.code_option_mask.len() {
-                // Non-editable bits: defaults & !mask
-                *byte = self.default_code_options[idx] & !self.code_option_mask[idx];
-            }
-        }
-
-        Some(upper)
+        self.code_options.upper_fixed().map(|fixed| fixed.to_vec())
     }
 }
 
@@ -748,52 +958,10 @@ pub static PARTS: phf::Map<&'static str, &'static Part> = phf_map! {
     "mcf8014" => &mcf8014::PART,
     "md001" => &md001::PART,
     "mf1101h" => &mf1101h::PART,
-    "msh32f01" => &msh32f01::PART,
     "ps2024" => &ps2024::PART,
     "qf9408" => &qf9408::PART,
-    "sh30f9010" => &sh30f9010::PART,
-    "sh30f9011" => &sh30f9011::PART,
-    "sh30f9013" => &sh30f9013::PART,
-    "sh30f9014" => &sh30f9014::PART,
-    "sh30f9020" => &sh30f9020::PART,
-    "sh30f9021" => &sh30f9021::PART,
-    "sh30f9025" => &sh30f9025::PART,
-    "sh30f9071" => &sh30f9071::PART,
-    "sh30f9072" => &sh30f9072::PART,
-    "sh30f9073" => &sh30f9073::PART,
-    "sh30f9074" => &sh30f9074::PART,
-    "sh30f9082" => &sh30f9082::PART,
-    "sh30f9810" => &sh30f9810::PART,
-    "sh30f9820" => &sh30f9820::PART,
-    "sh30f9821" => &sh30f9821::PART,
-    "sh30f9822" => &sh30f9822::PART,
-    "sh30f9823" => &sh30f9823::PART,
-    "sh30f9871" => &sh30f9871::PART,
-    "sh30f9872" => &sh30f9872::PART,
-    "sh32f205" => &sh32f205::PART,
-    "sh32f2053" => &sh32f2053::PART,
-    "sh32f2601" => &sh32f2601::PART,
-    "sh32f284" => &sh32f284::PART,
-    "sh32f9001" => &sh32f9001::PART,
-    "sh32f9002" => &sh32f9002::PART,
-    "sh32f9061" => &sh32f9061::PART,
-    "sh32f9062" => &sh32f9062::PART,
-    "sh32f9801" => &sh32f9801::PART,
-    "sh32f9803" => &sh32f9803::PART,
-    "sh32f9861" => &sh32f9861::PART,
-    "sh32f9b00" => &sh32f9b00::PART,
-    "sh33f2053" => &sh33f2053::PART,
-    "sh33f2054" => &sh33f2054::PART,
-    "sh33f2056" => &sh33f2056::PART,
-    "sh33f2057" => &sh33f2057::PART,
-    "sh33f2063" => &sh33f2063::PART,
-    "sh33f2801" => &sh33f2801::PART,
-    "sh33f2802" => &sh33f2802::PART,
-    "sh33f2811" => &sh33f2811::PART,
-    "sh33f2821" => &sh33f2821::PART,
     "sh366002" => &sh366002::PART,
     "sh366006" => &sh366006::PART,
-    "sh39a325" => &sh39a325::PART,
     "sh39f003" => &sh39f003::PART,
     "sh39f003a" => &sh39f003a::PART,
     "sh39f004" => &sh39f004::PART,
@@ -807,20 +975,15 @@ pub static PARTS: phf::Map<&'static str, &'static Part> = phf_map! {
     "sh39f3510" => &sh39f3510::PART,
     "sh39f5005" => &sh39f5005::PART,
     "sh39f5007" => &sh39f5007::PART,
-    "sh4223a" => &sh4223a::PART,
-    "sh4225" => &sh4225::PART,
     "sh68f091" => &sh68f091::PART,
     "sh68f093" => &sh68f093::PART,
     "sh68f093c" => &sh68f093c::PART,
     "sh68f097" => &sh68f097::PART,
     "sh68f097b" => &sh68f097b::PART,
     "sh68f097w" => &sh68f097w::PART,
-    "sh68f099a" => &sh68f099a::PART,
     "sh68f1000" => &sh68f1000::PART,
     "sh68f1001" => &sh68f1001::PART,
     "sh68f1002" => &sh68f1002::PART,
-    "sh68f1010" => &sh68f1010::PART,
-    "sh68f1050" => &sh68f1050::PART,
     "sh68f83" => &sh68f83::PART,
     "sh68f86" => &sh68f86::PART,
     "sh68f88" => &sh68f88::PART,
@@ -834,10 +997,6 @@ pub static PARTS: phf::Map<&'static str, &'static Part> = phf_map! {
     "sh68f902a" => &sh68f902a::PART,
     "sh68f903a" => &sh68f903a::PART,
     "sh68f91" => &sh68f91::PART,
-    "sh77p1651" => &sh77p1651::PART,
-    "sh77p1652" => &sh77p1652::PART,
-    "sh79e02" => &sh79e02::PART,
-    "sh79e021" => &sh79e021::PART,
     "sh79f081" => &sh79f081::PART,
     "sh79f0819" => &sh79f0819::PART,
     "sh79f0819a" => &sh79f0819a::PART,
@@ -1060,12 +1219,7 @@ pub static PARTS: phf::Map<&'static str, &'static Part> = phf_map! {
     "sh86f7066w" => &sh86f7066w::PART,
     "sh86f7086" => &sh86f7086::PART,
     "sh86f7088" => &sh86f7088::PART,
-    "sh87f8801" => &sh87f8801::PART,
-    "sh87f8805" => &sh87f8805::PART,
-    "sh87f8810" => &sh87f8810::PART,
-    "sh87f8815" => &sh87f8815::PART,
     "sh87f8941" => &sh87f8941::PART,
-    "sh87f8962" => &sh87f8962::PART,
     "sh88f2049" => &sh88f2049::PART,
     "sh88f2051" => &sh88f2051::PART,
     "sh88f2051a" => &sh88f2051a::PART,
@@ -1109,6 +1263,7 @@ pub fn find_parts_by_part_number(part_number: &[u8; 5]) -> Vec<&'static str> {
 #[cfg(test)]
 mod protection_tests {
     use super::*;
+    use hex_literal::hex;
 
     #[test]
     fn sh68f89_factory_record_round_trips() {
@@ -1124,7 +1279,7 @@ mod protection_tests {
         }
         let write = vec![false; 16];
 
-        let record = part.build_protection_record(&read, &write, &[0u8; 6]);
+        let record = part.build_protection_record(&read, &write, &[], 0, &[0u8; 6]);
         assert_eq!(record.len(), PROTECTION_RECORD_LEN);
         assert_eq!(
             &record[..8],
@@ -1134,27 +1289,142 @@ mod protection_tests {
         assert!(record[8..0x10].iter().all(|&b| b == 0));
         assert!(record[0x11..].iter().all(|&b| b == 0));
 
-        let (decoded_read, decoded_write) = part.decode_protection_record(&record);
+        let (decoded_read, decoded_write, _) = part.decode_protection_record(&record);
         assert_eq!(decoded_read, read);
         assert_eq!(decoded_write, write);
     }
 
     #[test]
+    fn fields_in_flash_are_kept_out_of_the_code_image() {
+        let part = &md001::PART;
+        assert_eq!(part.options_region(), Region::Flash);
+        assert_eq!(part.code_size(), 0x3fc0);
+        let image = vec![0x5a; part.flash_size];
+        assert_eq!(part.flash_layout(&[]).writable_len(&image), Ok(0x3fc0));
+        assert_eq!(sh68f89::PART.code_size(), sh68f89::PART.flash_size);
+    }
+
+    #[test]
+    fn changed_fixed_bits_of_the_upper_options_are_found() {
+        let part = &sh68f902::PART;
+        assert_eq!(
+            part.fixed_option_bits_changed(&hex!("a4c063c00f000088")),
+            None
+        );
+        assert_eq!(
+            part.fixed_option_bits_changed(&hex!("a4c063c00f000086")),
+            Some((7, 0xff, 0x88))
+        );
+        assert_eq!(part.fixed_option_bits_changed(&hex!("00000000")), None);
+        assert_eq!(
+            sh79f6442::PART.fixed_option_bits_changed(&hex!("0000000060000086")),
+            None
+        );
+        assert_eq!(
+            sh68f89::PART.fixed_option_bits_changed(&hex!("ffffffff")),
+            None
+        );
+    }
+
+    #[test]
+    fn ssp_inhibit_is_a_group_bit_only_on_security_level_4() {
+        let part = &sh68f90a::PART;
+        assert_eq!(part.ssp_inhibit(), SspInhibit::PerGroup);
+        let mut ssp = vec![false; 16];
+        ssp[1] = true;
+        let record = part.build_protection_record(&[], &[], &ssp, 0, &[0u8; 6]);
+        assert_eq!(record[0], 0x40);
+        assert_eq!(part.decode_protection_record(&record).2, ssp);
+
+        let part = &sh68f881::PART;
+        assert_eq!(part.ssp_inhibit(), SspInhibit::Flag);
+        let record = part.build_protection_record(&[], &[], &ssp, 0, &[0u8; 6]);
+        assert_eq!(record[0], 0);
+
+        assert_eq!(sh79f081a::PART.ssp_inhibit(), SspInhibit::None);
+    }
+
+    #[test]
     fn sh68f90a_protect_all_matches_validated_record() {
         let part = &sh68f90a::PART;
-        assert_eq!(part.security_level, 4);
+        assert_eq!(part.security_level, SecurityLevel::Level4);
         assert_eq!(part.sectors_per_protect_bit(), 8);
         assert_eq!(part.protect_group_count(), 16);
 
         let all = vec![true; 16];
-        let record = part.build_protection_record(&all, &all, &[0u8; 6]);
+        let record = part.build_protection_record(&all, &all, &[], 0x33, &[0u8; 6]);
 
         assert!(record[..8].iter().all(|&b| b == 0xbb));
         assert_eq!(record[0x10], 0x33);
 
-        let (r, w) = part.decode_protection_record(&record);
+        let (r, w, _) = part.decode_protection_record(&record);
         assert_eq!(r, all);
         assert_eq!(w, all);
+    }
+
+    #[test]
+    fn flash_layout_follows_option_byte_7() {
+        let part = PARTS.get("sh79f6442").unwrap();
+        let layout = |byte7: u8| part.flash_layout(&[0, 0, 0, 0, 0, 0, 0, byte7]);
+        assert_eq!(
+            (layout(0x88).code_end, layout(0x88).boot_start),
+            (0x10000, 0x10000)
+        );
+        assert_eq!(
+            (layout(0x80).code_end, layout(0x80).boot_start),
+            (0xf000, 0x10000)
+        );
+        assert_eq!(
+            (layout(0x38).code_end, layout(0x38).boot_start),
+            (0xec00, 0xec00)
+        );
+        assert_eq!(
+            (layout(0x70).code_end, layout(0x70).boot_start),
+            (0xec00, 0xfc00)
+        );
+        assert_eq!(part.flash_layout(&[0; 4]).code_end, 0x10000);
+        let other = PARTS.get("sh79f6488").unwrap();
+        assert_eq!(other.flash_layout(&[0; 8]).code_end, other.flash_size);
+    }
+
+    #[test]
+    fn boot_rom_sits_below_the_64k_boundary() {
+        let part = PARTS.get("sh79f6488").unwrap();
+        assert_eq!(part.boot_rom(), Some(0xfc00..0x10000));
+        assert_eq!(part.boot_rom_lock_addr(), 0x1100);
+        let small = PARTS.get("sh79f169").unwrap();
+        assert_eq!(small.boot_rom(), Some(0xfc00..0x10000));
+        assert_eq!(PARTS.get("sh68f90a").unwrap().boot_rom(), None);
+        assert_eq!(PARTS.get("sh68f881").unwrap().boot_rom(), None);
+    }
+
+    #[test]
+    fn reserved_flash_takes_only_blank_data() {
+        let part = PARTS.get("sh79f6442").unwrap();
+        let layout = part.flash_layout(&[0, 0, 0, 0, 0, 0, 0, 0x70]);
+        let mut image = vec![0u8; 0x10000];
+        image[0x100] = 1;
+        assert_eq!(layout.writable_len(&image), Ok(0xec00));
+        assert_eq!(layout.writable_len(&image[..0x200]), Ok(0x200));
+        image[0xfd00] = 1;
+        assert_eq!(
+            layout.writable_len(&image),
+            Err(FlashLayoutError::BootArea {
+                addr: 0xfd00,
+                start: 0xfc00
+            })
+        );
+        image[0xf000] = 1;
+        assert_eq!(
+            layout.writable_len(&image),
+            Err(FlashLayoutError::EepromHole {
+                addr: 0xf000,
+                start: 0xec00,
+                end: 0xfc00
+            })
+        );
+        let open = part.flash_layout(&[0, 0, 0, 0, 0, 0, 0, 0x88]);
+        assert_eq!(open.writable_len(&image), Ok(0x10000));
     }
 
     #[test]
@@ -1162,7 +1432,7 @@ mod protection_tests {
         let part = &sh68f90a::PART;
         let all = vec![true; 16];
         let pw = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-        let record = part.build_protection_record(&all, &all, &pw);
+        let record = part.build_protection_record(&all, &all, &[], 0x33, &pw);
 
         assert_eq!(
             &record[PROTECTION_PASSWORD_OFFSET..PROTECTION_PASSWORD_OFFSET + 6],
@@ -1174,17 +1444,10 @@ mod protection_tests {
     }
 
     #[test]
-    fn oversized_geometries_are_flagged_not_clamped_silently() {
-        assert!(sh32f9b00::PART.protection_exceeds_record());
-        assert!(sh30f9010::PART.protection_exceeds_record());
-        assert!(!sh68f90a::PART.protection_exceeds_record());
-        assert!(!sh68f89::PART.protection_exceeds_record());
-
-        let over = PARTS
-            .values()
-            .filter(|p| p.protection_exceeds_record())
-            .count();
-        assert_eq!(over, 52);
+    fn no_part_needs_more_groups_than_the_record_holds() {
+        for (name, part) in PARTS.entries() {
+            assert!(!part.protection_exceeds_record(), "{name}");
+        }
     }
 
     #[test]
@@ -1210,12 +1473,12 @@ mod protection_tests {
 
         let all = vec![true; 16];
         let none = vec![false; 16];
-        let record = part.build_protection_record(&all, &none, &[0u8; 6]);
+        let record = part.build_protection_record(&all, &none, &[], 0, &[0u8; 6]);
 
         assert_eq!(&record[..8], &[0x33; 8]);
         assert_eq!(record[0x10], 0x00);
 
-        let (r, w) = part.decode_protection_record(&record);
+        let (r, w, _) = part.decode_protection_record(&record);
         assert_eq!(r, all);
         assert_eq!(w, none);
     }
@@ -1223,7 +1486,7 @@ mod protection_tests {
     #[test]
     fn security_level_3_overrides_chip_type_granularity() {
         for part in PARTS.values() {
-            if part.security_level == 3 {
+            if part.security_level == SecurityLevel::Level3 {
                 assert_eq!(part.sectors_per_protect_bit(), 4, "{:?}", part.part_number);
             }
         }

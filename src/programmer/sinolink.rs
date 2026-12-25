@@ -6,8 +6,10 @@
 
 use super::{Project, Protection};
 use crate::parts::{
-    find_parts_by_part_number, hex_string, Part, Region, SecurityRecordFormat, Voltage,
-    PROTECTION_PASSWORD_LEN, PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
+    find_parts_by_part_number, hex_string, ChipType, CustomBlock, Part, Region, SecurityLevel,
+    SecurityRecordFormat, Voltage, BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET,
+    PROTECTION_FLAG_SSP_INHIBIT, PROTECTION_FLAG_ULTRA_SECURITY, PROTECTION_PASSWORD_LEN,
+    PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use log::debug;
@@ -278,6 +280,8 @@ pub enum SinoLinkError {
         code: u8,
         reason: &'static str,
     },
+    #[error("the boot ROM does not read back as written at {0:#x}")]
+    BootRomMismatch(u32),
     #[error("write at {addr:#x} failed: {reason} (status {code:#04x})")]
     WriteFailed {
         addr: u32,
@@ -298,6 +302,10 @@ pub enum SinoLinkError {
     PartNumberMismatch { expected: String, actual: String },
     #[error("customer key rejected (or the part did not answer the key check)")]
     KeyRejected,
+    #[error("The part hides its identity: it is write-protected or password-locked. Pass its password with --key, or mass-erase it")]
+    IdentityHidden,
+    #[error("The mass erase did not unlock the part: it is password-protected. Pass its password with --key")]
+    PasswordLocked,
     #[error("dongle replied with {got} bytes, expected at least {want}")]
     ShortReply { want: usize, got: usize },
     #[error("unsupported for this part: {0}")]
@@ -818,8 +826,8 @@ impl SinoLink {
 /// The part's default code options as eight bytes, words 0 and 1.
 fn default_options(part: &Part) -> [u8; 8] {
     let mut options = [0u8; 8];
-    let n = part.default_code_options.len().min(8);
-    options[..n].copy_from_slice(&part.default_code_options[..n]);
+    let defaults = part.code_options.defaults();
+    options[..defaults.len()].copy_from_slice(defaults);
     options
 }
 
@@ -837,7 +845,7 @@ pub struct ChipView {
     pub code_len: u32,
     pub eeprom_size: u32,
     pub isp_size: u32,
-    pub custom_block: u8,
+    pub custom_block: CustomBlock,
     pub customer_id: u32,
 }
 
@@ -849,12 +857,12 @@ impl ChipView {
         if part.security.address == 0 {
             wc &= !0x10;
         }
-        if part.part_num_address != 0 {
+        if part.part_num_address.is_some() {
             wc &= !0x1_e400;
         }
         // Bit 16 is a licence setting that is not modelled here.
         wc &= !0x10000;
-        if part.chip_type == 7 {
+        if part.chip_type == ChipType::Type7 {
             wc |= if part.jtag_id == 0x3213 {
                 0x20_0000
             } else {
@@ -863,14 +871,12 @@ impl ChipView {
         }
         // UnitByte is 1 for every 8051 part.
         let mut flash = part.flash_size as u32;
-        if part.custom_block == 1 {
+        if part.custom_block == CustomBlock::CodeEnd {
             flash -= 0x40;
         }
-        let family = if part.chip_type == 8 {
-            3
-        } else if part.custom_block == 1 {
+        let family = if part.custom_block == CustomBlock::CodeEnd {
             1
-        } else if part.chip_type == 7 && part.jtag_id != 0x3213 {
+        } else if part.chip_type == ChipType::Type7 && part.jtag_id != 0x3213 {
             2
         } else {
             0
@@ -885,31 +891,17 @@ impl ChipView {
             custom_block: part.custom_block,
             customer_id: part.customer_id.address,
         };
-        if wc & 0x10_0000 != 0 {
-            let size = |nibble: u8, unit: u32| match nibble {
-                0..=8 => u32::from(8 - nibble) * unit,
-                _ => 0,
-            };
-            let isp = size(options[7] >> 4, 0x400);
-            let e2 = size(options[7] & 0x0f, 0x200);
-            let f0 = part.flash_size as u32;
-            let cap: u32 = if f0 > 0x10000 {
-                0x20000
-            } else if f0 > 0x8000 {
-                0x10000
-            } else {
-                0x8000
-            };
-            let c = f0.min(cap.saturating_sub(e2 + isp));
+        if let Some((isp, e2)) = part.option_area_sizes(options) {
+            let c = part.flash_layout(options).code_end as u32;
             return ChipView {
                 code_size: c,
                 code_len: c,
-                eeprom_size: e2,
-                isp_size: isp,
+                eeprom_size: e2 as u32,
+                isp_size: isp as u32,
                 ..view
             };
         }
-        let mask_area = if part.iap == 1 && part.isp_size != 0 && !flash.is_multiple_of(0x10000) {
+        let mask_area = if part.iap && part.isp_size != 0 && !flash.is_multiple_of(0x10000) {
             flash.next_multiple_of(0x10000) - flash - part.isp_size
         } else {
             0
@@ -926,13 +918,11 @@ impl ChipView {
     /// Customer block: CID, option word 0, security record and S/N.
     pub fn customer_block(&self) -> u32 {
         match self.custom_block {
-            0 => 0,
-            1 => self.code_size,
-            2 => 0x800,
-            3 => 0x1000,
-            4 => 0x2000,
-            6 => self.code_size - 0x20,
-            _ => self.customer_id,
+            CustomBlock::Code => 0,
+            CustomBlock::CodeEnd => self.code_size,
+            CustomBlock::Info0800 => 0x800,
+            CustomBlock::Info1000 => 0x1000,
+            CustomBlock::Info2000 => 0x2000,
         }
     }
 
@@ -1245,10 +1235,10 @@ pub fn build_block(
         _ => 0,
     };
     b[E2_AREA] = u8::from(project.eeprom_area);
-    b[CUSTOM_BLOCK] = part.custom_block;
-    b[RESET_PIN] = part.reset_pin;
+    b[CUSTOM_BLOCK] = part.custom_block.code();
+    b[RESET_PIN] = u8::from(part.reset_pin);
     b[USE_RESET_PIN] = u8::from(settings.use_reset_pin);
-    b[CHIP_TYPE] = part.chip_type;
+    b[CHIP_TYPE] = part.chip_type.code();
     // The integer JTAG ID reads 161B back as 161A.
     let jtag = if part.jtag_id == 0x161b {
         0x161a
@@ -1256,8 +1246,9 @@ pub fn build_block(
         part.jtag_id
     };
     b[JTAG_ID..JTAG_ID + 2].copy_from_slice(&jtag.to_le_bytes());
-    put32(&mut b, SECTOR_SIZE, (part.sector_size as u32) & 0xffff);
-    let sectors = chip.code_size.div_ceil(part.sector_size as u32);
+    let sector_size = part.sector_size.bytes() as u32;
+    put32(&mut b, SECTOR_SIZE, sector_size);
+    let sectors = chip.code_size.div_ceil(sector_size);
     put32(&mut b, SECTOR_COUNT, sectors);
     put32(&mut b, ISP_SIZE, chip.isp_size & 0xffff);
     put32(&mut b, E2_SIZE, chip.eeprom_size);
@@ -1265,13 +1256,13 @@ pub fn build_block(
     put32(&mut b, CRC32_LEN, chip.code_len);
     put32(&mut b, CODE_LEN_COPY, chip.code_len);
     put32(&mut b, E2_SIZE_COPY, chip.eeprom_size);
-    b[SECURITY_LEVEL] = part.security_level;
+    b[SECURITY_LEVEL] = part.security_level.code();
     b[POWER] = settings.power.param();
     b[POWER_ON_TIME] = settings.power_on_time;
     b[POWER_ON_TIME_LESS_2] = settings.power_on_time.wrapping_sub(2);
 
     if let Some((start, end)) = project.sectors {
-        let size = part.sector_size as u32;
+        let size = part.sector_size.bytes() as u32;
         for k in start / size..end.div_ceil(size) {
             let (base, bit) = if k < 256 {
                 (SECTORS_LOW, k)
@@ -1287,25 +1278,17 @@ pub fn build_block(
     }
     b[ERASE_DELAY] = part.erase_delay;
 
-    b[IAP] = part.iap;
+    b[IAP] = u8::from(part.iap);
     b[LINK] = match settings.link {
         Link::FourWire => 0,
         Link::SingleWire => 1,
     };
     put32(&mut b, CHIP_VERSION, part.chip_version & 0xffff);
-    if part.option_byte_count > 0 {
-        b[OPTION_BYTE_COUNT] = part.option_byte_count as u8;
+    {
+        b[OPTION_BYTE_COUNT] = part.code_options.count() as u8;
         b[OPTIONS..OPTIONS + 8].copy_from_slice(&options);
     }
-    let sectors_per_unit = if part.security_level == 3 {
-        4
-    } else {
-        match part.chip_type {
-            0 | 1 => 1,
-            7 => 8,
-            _ => 2,
-        }
-    };
+    let sectors_per_unit = part.sectors_per_protect_bit() as u32;
     let units = sectors.div_ceil(sectors_per_unit) as usize;
     for k in 0..units {
         let lock = project.read_protect.get(k).copied().unwrap_or(false);
@@ -1317,13 +1300,19 @@ pub fn build_block(
         };
         set(4 * k, lock);
         set(4 * k + 1, lock);
-        set(4 * k + 2, inhibit && part.security_level != 4);
+        set(
+            4 * k + 2,
+            if part.security_level == SecurityLevel::Level4 {
+                project.ssp_inhibit.get(k).copied().unwrap_or(false)
+            } else {
+                inhibit
+            },
+        );
         set(4 * k + 3, inhibit);
     }
     b[PROTECT_BYTES] = units.div_ceil(2) as u8;
-    let any_inhibit = project.write_protect.iter().any(|&w| w);
-    b[ULTRA_SECURITY] = u8::from(any_inhibit);
-    b[SSP_INHIBIT] = u8::from(any_inhibit);
+    b[ULTRA_SECURITY] = u8::from(project.protection_flags & PROTECTION_FLAG_ULTRA_SECURITY != 0);
+    b[SSP_INHIBIT] = u8::from(project.protection_flags & PROTECTION_FLAG_SSP_INHIBIT != 0);
     b[FREQUENCY_DIVISION] = part.frequency_division;
 
     // The CRC-32 range ends at the 64-byte line after the last non-zero code byte past byte 0.
@@ -1405,7 +1394,11 @@ pub struct SinoLinkProgrammer {
     cancelled: Arc<AtomicBool>,
     unlock_key: Option<[u8; 8]>,
     ignore_part_number: bool,
+    key_rejected: bool,
+    allow_locked: bool,
+    identity_hidden: bool,
     stored_custom: Option<Vec<u8>>,
+    stored_option_word_1: Option<[u8; 4]>,
     connected: bool,
     project: Project,
     chip: ChipView,
@@ -1422,11 +1415,6 @@ impl SinoLinkProgrammer {
         if settings.link == Link::SingleWire && part.writer_capacity & 0x80000 == 0 {
             return Err(SinoLinkError::NoSingleWire(name.to_uppercase()));
         }
-        if part.chip_type >= 0x20 {
-            return Err(SinoLinkError::Unsupported(
-                "only 8051 parts are driven through the SinoLink so far",
-            ));
-        }
         let link = SinoLink::open()?;
         Ok(Self {
             link,
@@ -1436,7 +1424,11 @@ impl SinoLinkProgrammer {
             cancelled,
             unlock_key: None,
             ignore_part_number: false,
+            key_rejected: false,
+            allow_locked: false,
+            identity_hidden: false,
             stored_custom: None,
+            stored_option_word_1: None,
             connected: false,
             project: Project::default(),
             chip: ChipView::new(part, &default_options(part)),
@@ -1451,13 +1443,17 @@ impl SinoLinkProgrammer {
         self.ignore_part_number = ignore;
     }
 
+    pub fn set_allow_locked(&mut self, allow: bool) {
+        self.allow_locked = allow;
+    }
+
     /// What the operation is about to do; the whole project is described in the parameter block,
     /// so it has to be known before the session opens.
     pub fn set_project(&mut self, project: Project) {
         let mut options = default_options(self.part);
-        if let Some(word0) = &project.code_options {
-            let m = word0.len().min(4);
-            options[..m].copy_from_slice(&word0[..m]);
+        if let Some(given) = &project.code_options {
+            let m = given.len().min(8);
+            options[..m].copy_from_slice(&given[..m]);
         }
         self.chip = ChipView::new(self.part, &options);
         self.project = project;
@@ -1508,7 +1504,8 @@ impl SinoLinkProgrammer {
         // A rejected key does not abort; the later operation on a still-locked part reports it. The
         // read, write and erase frames themselves need no key.
         if let Some(key) = self.unlock_key {
-            if let Err(SinoLinkError::KeyRejected) = self.link.key(&key) {
+            self.key_rejected = matches!(self.link.key(&key), Err(SinoLinkError::KeyRejected));
+            if self.key_rejected {
                 eprintln!("Unlock key rejected: the part may be locked or the key is wrong");
             }
         }
@@ -1522,7 +1519,73 @@ impl SinoLinkProgrammer {
                 CUSTOM_FIELDS_REGION as u16,
             )
             .ok();
+        self.stored_option_word_1 = if self.part.code_options.count() > 4 {
+            self.link
+                .read(
+                    self.chip.customer_block() + 0x100,
+                    self.customer_region(),
+                    4,
+                )
+                .ok()
+                .and_then(|w| w.try_into().ok())
+        } else {
+            None
+        };
+        self.report_custom_fields();
         Ok(())
+    }
+
+    fn report_custom_fields(&self) {
+        let Some(custom) = &self.stored_custom else {
+            return;
+        };
+        let base = self.part.customer_id.address;
+        let field = |addr: u32, len: usize| -> Option<&[u8]> {
+            let off = (addr - base) as usize;
+            custom.get(off..off + len)
+        };
+        if let Some(v) = field(self.part.customer_id.address, 4) {
+            eprintln!("Customer ID: {}", hex_string(v));
+        }
+        if let Some(v) = field(self.part.operation_number.address, 2) {
+            eprintln!("Operation Number: {}", hex_string(v));
+        }
+        let security_len = self.part.security_length();
+        if let Some(v) = field(self.part.security.address, security_len) {
+            if self.part.security_record_format == SecurityRecordFormat::Record19 {
+                let (read, write, _) = self.part.decode_protection_record(v);
+                let groups = self.part.protect_group_count();
+                let r = read.iter().filter(|&&b| b).count();
+                let w = write.iter().filter(|&&b| b).count();
+                let flags = v.get(PROTECTION_FLAG_OFFSET).copied().unwrap_or(0);
+                if r == 0 && w == 0 && flags == 0 {
+                    eprintln!("Security: unprotected ({} groups)", groups);
+                } else {
+                    eprintln!(
+                        "Security: {}/{} group(s) read-protected, {}/{} write-protected, flags {:02x} (sinodude security to list them)",
+                        r, groups, w, groups, flags
+                    );
+                }
+            }
+        }
+        if let Some(v) = field(self.part.serial_number.address, 4) {
+            eprintln!("Serial Number: {}", hex_string(v));
+        }
+        if let Some(options) = self.stored_code_options() {
+            eprintln!("Code Options: {}", hex_string(&options));
+        }
+    }
+
+    pub fn stored_code_options(&self) -> Option<Vec<u8>> {
+        let custom = self.stored_custom.as_ref()?;
+        let base = self.part.customer_id.address;
+        let count = self.part.code_options.count();
+        let off = (self.part.customer_option.address - base) as usize;
+        let mut options = custom.get(off..off + count.min(4))?.to_vec();
+        if count > 4 {
+            options.extend_from_slice(&self.stored_option_word_1?);
+        }
+        Some(options)
     }
 
     /// Family 1 keeps its customer block in code space.
@@ -1555,8 +1618,20 @@ impl SinoLinkProgrammer {
         if actual == self.part.part_number {
             return Ok(());
         }
-        // A locked or blank part answers the identity read with all 0x00 or 0xFF: there is no
-        // number to check, so skip rather than fail.
+        // A write-protected or password-locked part hides its identity; a mass erase may still clear it.
+        if actual.iter().all(|&b| b == 0xff) && !self.ignore_part_number {
+            if !self.allow_locked {
+                return Err(if self.unlock_key.is_some() && self.key_rejected {
+                    SinoLinkError::KeyRejected
+                } else {
+                    SinoLinkError::IdentityHidden
+                });
+            }
+            self.identity_hidden = true;
+            eprintln!("The part hides its identity (write-protected or password-locked); trying a mass erase");
+        }
+        // A blank part answers the identity read with all 0x00 or 0xFF: there is no number to
+        // check, so skip rather than fail.
         if actual.iter().all(|&b| b == 0x00) || actual.iter().all(|&b| b == 0xff) {
             eprintln!("No part number read back (locked or blank); skipping the identity check");
             return Ok(());
@@ -1700,12 +1775,28 @@ impl SinoLinkProgrammer {
         self.write_region(Region::Custom, 0, &data[..n], "eeprom")
     }
 
-    /// Option word 1 for a fresh project: the part's default option bytes 4..8.
+    /// Option bytes 4..8 to leave on the part after a whole-chip erase: the ones given, else the
+    /// ones it had when a write keeps its options, else the part's defaults.
     fn option_word_1(&self) -> Option<[u8; 4]> {
-        if self.part.option_byte_count <= 4 {
+        if self.part.code_options.count() <= 4 {
             return None;
         }
-        Some(default_options(self.part)[4..8].try_into().unwrap())
+        let given = self
+            .project
+            .code_options
+            .as_deref()
+            .and_then(|o| o.get(4..8))
+            .and_then(|w| w.try_into().ok());
+        let kept = self
+            .project
+            .program
+            .then_some(self.stored_option_word_1)
+            .flatten();
+        Some(
+            given
+                .or(kept)
+                .unwrap_or_else(|| default_options(self.part)[4..8].try_into().unwrap()),
+        )
     }
 
     /// The whole-chip erase type. Family 2 reads option word 1 back and widens the erase when its
@@ -1746,7 +1837,11 @@ impl SinoLinkProgrammer {
 
     pub fn mass_erase(&mut self) -> Result<()> {
         let ty = self.whole_chip_erase_type()?;
-        self.erase_with_type(ty)
+        let result = self.erase_with_type(ty);
+        if self.identity_hidden && result.is_err() {
+            return Err(SinoLinkError::PasswordLocked);
+        }
+        result
     }
 
     /// Erase with an explicit `cmd 0x45` type: 1 code (`0xAA`, `0x4B` on ChipType 7), 2 code and
@@ -1759,7 +1854,7 @@ impl SinoLinkProgrammer {
     }
 
     pub fn erase_sectors(&mut self, start_addr: u32, end_addr: u32) -> Result<()> {
-        let size = self.part.sector_size as u32;
+        let size = self.part.sector_size.bytes() as u32;
         let first = start_addr / size * size;
         let count = end_addr.saturating_sub(first).div_ceil(size);
         eprintln!("Erasing {count} sector(s) of {size} bytes from {first:#x}");
@@ -1775,6 +1870,44 @@ impl SinoLinkProgrammer {
         let n = self.part.flash_size.min(firmware.len());
         self.write_region(Region::Flash, 0, &firmware[..n], "flash")?;
         Ok(())
+    }
+
+    // No re-link here: the boot ROM stays open only for as long as the erase session lasts.
+    pub fn write_boot_rom(&mut self, addr: u32, data: &[u8], lock: bool) -> Result<()> {
+        eprintln!(
+            "Writing {} bytes to the boot ROM at {:#x}",
+            data.len(),
+            addr
+        );
+        self.link
+            .write(self.part.boot_rom_lock_addr(), Region::Custom, &[0])?;
+        for (i, chunk) in data.chunks(0x100).enumerate() {
+            self.check_cancelled()?;
+            let at = addr + (i * 0x100) as u32;
+            self.link.write(at, Region::Custom, chunk)?;
+            if self.link.read(at, Region::Custom, chunk.len() as u16)? != chunk {
+                return Err(SinoLinkError::BootRomMismatch(at));
+            }
+        }
+        if lock {
+            eprintln!("Locking the boot ROM");
+            let at = self.part.boot_rom_lock_addr();
+            self.link.write(at, Region::Custom, &[BOOT_ROM_LOCKED])?;
+            if self.link.read(at, Region::Custom, 1)? != [BOOT_ROM_LOCKED] {
+                return Err(SinoLinkError::BootRomMismatch(at));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_boot_rom_lock(&mut self) -> Result<u8> {
+        let lock = self.read_region(
+            Region::Custom,
+            self.part.boot_rom_lock_addr(),
+            1,
+            "boot ROM lock",
+        )?;
+        Ok(lock[0])
     }
 
     pub fn write_flash_range(&mut self, firmware: &[u8], start: usize, end: usize) -> Result<()> {
@@ -1871,10 +2004,12 @@ impl SinoLinkProgrammer {
             PROTECTION_RECORD_LEN,
             "security",
         )?;
-        let (read, write) = self.part.decode_protection_record(&raw);
+        let (read, write, ssp_inhibit) = self.part.decode_protection_record(&raw);
         Ok(Protection {
             read,
             write,
+            ssp_inhibit,
+            flags: raw.get(PROTECTION_FLAG_OFFSET).copied().unwrap_or(0),
             record: raw,
         })
     }
@@ -1884,6 +2019,8 @@ impl SinoLinkProgrammer {
         &mut self,
         read_protect: &[bool],
         write_protect: &[bool],
+        ssp_inhibit: &[bool],
+        flags: u8,
         new_password: Option<&[u8; PROTECTION_PASSWORD_LEN]>,
     ) -> Result<()> {
         if self.part.security_record_format != SecurityRecordFormat::Record19 {
@@ -1914,9 +2051,13 @@ impl SinoLinkProgrammer {
         if let Some(p) = new_password {
             password = *p;
         }
-        let record = self
-            .part
-            .build_protection_record(read_protect, write_protect, &password);
+        let record = self.part.build_protection_record(
+            read_protect,
+            write_protect,
+            ssp_inhibit,
+            flags,
+            &password,
+        );
 
         // Erased flash reads 0x00 here and programming only sets bits, so a bit already burnt
         // cannot be cleared without a mass erase.

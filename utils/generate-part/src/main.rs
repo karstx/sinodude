@@ -339,10 +339,12 @@ fn parse_gpt_content(content: &str) -> Result<PartDefinition, GptError> {
     let int_field = |key: &str| -> u32 {
         fields
             .get(key)
-            .and_then(|s| match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => s.parse::<f64>().ok().map(|v| v.round() as u32),
-            })
+            .and_then(
+                |s| match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => s.parse::<f64>().ok().map(|v| v.round() as u32),
+                },
+            )
             .unwrap_or(0)
     };
     let reset_pin = int_field("RESETPIN") as u8;
@@ -444,10 +446,10 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
     ));
     if part.options.is_empty() {
         output
-            .push_str("use super::{AddressField, Options, Part, SecurityRecordFormat, Voltage};\n");
+            .push_str("use super::{AddressField, ChipType, CodeOptions, CustomBlock, Options, Part, SectorSize, SecurityLevel, SecurityRecordFormat, Voltage};\n");
     } else {
         output.push_str(
-            "use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};\n",
+            "use super::{AddressField, ChipType, CodeOptions, CustomBlock, OptionInfo, Options, Part, SectorSize, SecurityLevel, SecurityRecordFormat, Voltage};\n",
         );
     }
     output.push_str("use hex_literal::hex;\n");
@@ -459,31 +461,33 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
         "    part_number: hex!(\"{}\"),\n",
         part_number_bytes
     ));
-    output.push_str(&format!("    chip_type: 0x{:02x},\n", part.chip_type));
-    output.push_str(&format!("    custom_block: 0x{:02x},\n", part.custom_block));
     output.push_str(&format!(
-        "    product_block: 0x{:02x},\n",
-        part.product_block
+        "    chip_type: ChipType::{},\n",
+        chip_type_variant(part.chip_type).unwrap()
+    ));
+    output.push_str(&format!(
+        "    custom_block: CustomBlock::{},\n",
+        custom_block_variant(part.custom_block).unwrap()
     ));
     output.push_str(&format!("    flash_size: {},\n", part.flash_size));
     output.push_str(&format!("    eeprom_size: {},\n", part.eeprom));
     output.push_str(&format!(
-        "    default_code_options: &hex!(\"{}\"),\n",
-        default_code_options
-    ));
-    output.push_str(&format!(
-        "    code_option_mask: &hex!(\"{}\"),\n",
+        "    code_options: CodeOptions::{} {{\n        defaults: hex!(\"{}\"),\n        mask: hex!(\"{}\"),\n    }},\n",
+        code_options_variant(part.option_byte_count).unwrap(),
+        default_code_options,
         code_option_mask
     ));
     output.push_str(&format!("    jtag_id: 0x{:04x},\n", part.jtag_id));
-    output.push_str(&format!("    sector_size: {},\n", part.sector_size));
     output.push_str(&format!(
-        "    option_byte_count: {},\n",
-        part.option_byte_count
+        "    sector_size: SectorSize::{},\n",
+        sector_size_variant(part.sector_size).unwrap()
     ));
-    output.push_str(&format!("    security_level: {},\n", part.security_level));
-    output.push_str(&format!("    bank_type: {},\n", part.bank_type));
-    output.push_str(&format!("    reset_pin: {},\n", part.reset_pin));
+    output.push_str(&format!(
+        "    security_level: SecurityLevel::{},\n",
+        security_level_variant(part.security_level).unwrap()
+    ));
+    output.push_str(&format!("    bank_type: {},\n", part.bank_type != 0));
+    output.push_str(&format!("    reset_pin: {},\n", part.reset_pin != 0));
     output.push_str(&format!("    erase_delay: {},\n", part.erase_delay));
     output.push_str(&format!(
         "    frequency_division: {},\n",
@@ -493,13 +497,13 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
         "    writer_capacity: 0x{:x},\n",
         part.writer_capacity
     ));
-    output.push_str(&format!("    iap: {},\n", part.iap));
+    output.push_str(&format!("    iap: {},\n", part.iap != 0));
     output.push_str(&format!("    isp_size: {},\n", part.isp_size));
     output.push_str(&format!("    chip_version: {},\n", part.chip_version));
-    output.push_str(&format!(
-        "    part_num_address: 0x{:x},\n",
-        part.part_num_address
-    ));
+    output.push_str(&match part.part_num_address {
+        0 => "    part_num_address: None,\n".to_string(),
+        addr => format!("    part_num_address: Some(0x{:x}),\n", addr),
+    });
 
     // Address fields
     fn format_address_field(addr: &AddressField) -> String {
@@ -620,6 +624,56 @@ struct Cli {
     decrypt_only: bool,
 }
 
+fn chip_type_variant(chip_type: u8) -> Option<&'static str> {
+    Some(match chip_type {
+        0 => "Type0",
+        2 => "Type2",
+        4 => "Type4",
+        7 => "Type7",
+        _ => return None,
+    })
+}
+
+fn custom_block_variant(custom_block: u8) -> Option<&'static str> {
+    Some(match custom_block {
+        0 => "Code",
+        1 => "CodeEnd",
+        2 => "Info0800",
+        3 => "Info1000",
+        4 => "Info2000",
+        _ => return None,
+    })
+}
+
+fn code_options_variant(option_byte_count: usize) -> Option<&'static str> {
+    Some(match option_byte_count {
+        4 => "Four",
+        8 => "Eight",
+        _ => return None,
+    })
+}
+
+fn sector_size_variant(sector_size: usize) -> Option<&'static str> {
+    Some(match sector_size {
+        512 => "S512",
+        1024 => "S1024",
+        2048 => "S2048",
+        _ => return None,
+    })
+}
+
+fn security_level_variant(security_level: u8) -> Option<&'static str> {
+    Some(match security_level {
+        0 => "Level0",
+        1 => "Level1",
+        2 => "Level2",
+        3 => "Level3",
+        4 => "Level4",
+        5 => "Level5",
+        _ => return None,
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -650,6 +704,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Decrypted: {}", decrypted_path);
 
         if cli.decrypt_only {
+            continue;
+        }
+
+        // sinodude has no variant for what it cannot program: the vendor's Andes and 32-bit parts
+        // (security levels above 5) and chip types 1 and 6, which the vendor's own tool removes
+        // from its list.
+        if part.bank_type > 1 || part.reset_pin > 1 || part.iap > 1 {
+            println!("  Skipped: a flag field is neither 0 nor 1");
+            continue;
+        }
+        if code_options_variant(part.option_byte_count).is_none()
+            || sector_size_variant(part.sector_size).is_none()
+        {
+            println!(
+                "  Skipped: unsupported option byte count {} or sector size {}",
+                part.option_byte_count, part.sector_size
+            );
+            continue;
+        }
+        if chip_type_variant(part.chip_type).is_none()
+            || custom_block_variant(part.custom_block).is_none()
+            || security_level_variant(part.security_level).is_none()
+        {
+            println!(
+                "  Skipped: unsupported chip type {}, custom block {} or security level {}",
+                part.chip_type, part.custom_block, part.security_level
+            );
             continue;
         }
 

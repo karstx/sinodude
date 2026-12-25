@@ -21,7 +21,7 @@ use atmega_hal::{
 // Power - D6 (output)
 
 // Firmware version
-const VERSION_MAJOR: u8 = 3;
+const VERSION_MAJOR: u8 = 4;
 const VERSION_MINOR: u8 = 0;
 
 // Serial protocol commands
@@ -93,7 +93,36 @@ struct IcpController {
     delay: Delay<MHz16>,
     connected: bool,
     mode: Mode,
-    chip_type: Option<u8>,
+    chip_type: Option<ChipType>,
+}
+
+/// The programming protocol a part speaks, numbered as the host sends it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChipType {
+    Type0 = 0,
+    Type2 = 2,
+    Type4 = 4,
+    Type7 = 7,
+}
+
+impl ChipType {
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Type0),
+            2 => Some(Self::Type2),
+            4 => Some(Self::Type4),
+            7 => Some(Self::Type7),
+            _ => None,
+        }
+    }
+
+    // These parts address more than 64 KB through a bank byte.
+    fn has_bank_byte(self) -> bool {
+        match self {
+            Self::Type0 | Self::Type2 => false,
+            Self::Type4 | Self::Type7 => true,
+        }
+    }
 }
 
 impl IcpController {
@@ -108,18 +137,22 @@ impl IcpController {
     }
 
     fn init(&mut self) {
-        self.pins.power.set_high();
-        self.pins.tck.set_low();
-        self.pins.tdi.set_low();
-        self.pins.tms.set_low();
+        self.power_off();
     }
 
     fn power_on(&mut self) {
+        self.set_tdo_pull_up(true);
         self.pins.power.set_low();
     }
 
     fn power_off(&mut self) {
         self.pins.power.set_high();
+        // A signal left high back-powers the target through its pins, so it never sees a power-on reset.
+        self.pins.tck.set_low();
+        self.pins.tdi.set_low();
+        self.pins.tms.set_low();
+        self.mode = Mode::Unset;
+        self.set_tdo_pull_up(false);
         self.connected = false;
     }
 
@@ -155,27 +188,38 @@ impl IcpController {
         self.pins.tdo.is_high()
     }
 
-    fn set_chip_type(&mut self, chip_type: u8) {
+    fn set_tdo_pull_up(&mut self, on: bool) {
+        // The TDO pull-up alone keeps some targets alive while their supply is off.
+        let port = unsafe { &*pac::PORTD::ptr() };
+        port.portd().modify(|r, w| unsafe {
+            w.bits(if on { r.bits() | 0x04 } else { r.bits() & !0x04 })
+        });
+    }
+
+    fn set_chip_type(&mut self, chip_type: ChipType) {
         self.chip_type = Some(chip_type);
     }
 
     fn connect(&mut self) -> bool {
+        // Entry only works from a power cycle, and an aborted session can leave the target powered.
+        self.power_off();
+        self.delay.delay_ms(250u8);
+        self.delay.delay_ms(50u8);
         self.power_on();
+        self.enter_icp()
+    }
 
-        // Wait for power stabilization
-        self.delay.delay_ms(5u8);
-
-        // Initial setup: Set TCK, TDI, TMS high
+    fn enter_icp(&mut self) -> bool {
+        self.tck_high();
         self.tms_high();
         self.tdi_high();
-        self.tck_high();
 
-        self.delay.delay_ms(3u8);
+        self.delay.delay_ms(2u8);
 
         self.tck_low();
-        self.delay_us(2);
+        self.delay_us(1);
         self.tck_high();
-        self.delay_us(50);
+        self.delay_us(32);
 
         // 165 TMS toggles
         for _ in 0..165 {
@@ -209,25 +253,24 @@ impl IcpController {
             self.delay_us(2);
         }
 
-        self.delay_us(8);
+        self.delay_us(5);
 
         self.tms_low();
+        self.shift_out_setup_first(0x96);
 
-        // Enter ICP mode (send mode byte 150)
-        self.mode = Mode::Icp;
-        self.start_mode();
-
-        // 1644 TCK cycles
-        for _ in 0..1644u16 {
-            self.tck_high();
-            self.delay_us(2);
+        for _ in 0..1636u16 {
             self.tck_low();
+            self.delay_us(2);
+            self.tck_high();
             self.delay_us(2);
         }
 
-        self.reset();
-
+        self.delay_us(5);
+        self.tms_high();
+        self.delay_us(2);
+        self.tms_low();
         self.delay_us(10);
+        self.mode = Mode::Ready;
 
         // Verify connection with ping
         if self.check() {
@@ -303,6 +346,21 @@ impl IcpController {
         self.delay_us(2);
         self.tck_low();
         self.delay_us(2);
+    }
+
+    fn shift_out_setup_first(&mut self, mut byte: u8) {
+        for _ in 0..8 {
+            self.tck_low();
+            if byte & 0x80 != 0 {
+                self.tdi_high();
+            } else {
+                self.tdi_low();
+            }
+            self.delay_us(2);
+            self.tck_high();
+            self.delay_us(2);
+            byte <<= 1;
+        }
     }
 
     fn disconnect(&mut self) {
@@ -581,18 +639,90 @@ impl IcpController {
         value
     }
 
-    fn icp_select_program_space(&mut self, chip_type: u8) {
+    fn clock(&mut self, count: u16) {
+        for _ in 0..count {
+            self.delay_us(2);
+            self.tck_high();
+            self.delay_us(2);
+            self.tck_low();
+        }
+    }
+
+    fn icp_set_address_type0(&mut self, addr: u32) {
+        self.send_icp_byte(0x46);
+        self.send_icp_byte(0xfe);
+        self.send_icp_byte(0xff);
+        self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_L);
+        self.send_icp_byte((addr & 0xFF) as u8);
+        self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_H);
+        self.send_icp_byte(((addr & 0xFF00) >> 8) as u8);
+    }
+
+    // Chip type 0 programs one byte per command and answers each with the byte it stored.
+    fn icp_write_region_type0(&mut self, addr: u32, data: &[u8], cmd: u8) -> bool {
+        self.icp_set_address_type0(addr);
+        for &byte in data {
+            self.send_icp_byte(icp_cmd::ICP_SET_IB_DATA);
+            self.send_icp_byte(byte);
+            self.send_icp_byte(cmd);
+            self.send_icp_byte(0x05);
+            self.send_icp_byte(0x0a);
+            self.send_icp_byte(0x09);
+            self.send_icp_byte(0x06);
+            self.clock(17);
+            self.delay_us(32);
+            self.clock(46);
+            if !self.tdo_read() {
+                return false;
+            }
+            if self.receive_icp_byte() != byte {
+                return false;
+            }
+        }
+        self.send_icp_byte(icp_cmd::ICP_PING);
+        self.send_icp_byte(0xff);
+        true
+    }
+
+    // Chip type 0 takes no erase opcode: the same command erases the whole chip or one sector.
+    fn icp_erase_type0(&mut self, addr: u32) -> bool {
+        self.icp_set_address_type0(addr);
+        self.send_icp_byte(icp_cmd::ICP_SET_IB_DATA);
+        self.send_icp_byte(0x00);
+        self.send_icp_byte(((addr & 0xFF0000) >> 16) as u8);
+        self.send_icp_byte(0x05);
+        self.send_icp_byte(0x0a);
+        self.send_icp_byte(0x09);
+        self.send_icp_byte(0x06);
+        self.clock(16);
+        self.tck_high();
+        self.delay.delay_ms(30u8);
+        self.tck_low();
+        self.delay.delay_ms(30u8);
+        self.clock(800);
+        self.delay.delay_ms(2u8);
+        for _ in 0..40 {
+            self.clock(1);
+            if self.tdo_read() {
+                self.clock(9);
+                self.tck_high();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn icp_select_program_space(&mut self, chip_type: ChipType) {
         let space: u8 = match chip_type {
-            0 => 0xfe,
-            2 | 4 | 6 | 7 => 0xf0,
-            _ => return,
+            ChipType::Type0 => 0xfe,
+            ChipType::Type2 | ChipType::Type4 | ChipType::Type7 => 0xf0,
         };
         self.send_icp_byte(0x46);
         self.send_icp_byte(space);
         self.send_icp_byte(0xff);
     }
 
-    fn icp_erase_opcode(mode: u8, sub_flag: u8, chip_type: u8) -> u8 {
+    fn icp_erase_opcode(mode: u8, sub_flag: u8, chip_type: ChipType) -> u8 {
         match mode {
             0 => {
                 if sub_flag == 0 {
@@ -602,14 +732,14 @@ impl IcpController {
                 }
             }
             1 => {
-                if chip_type == 7 {
+                if chip_type == ChipType::Type7 {
                     0x4b
                 } else {
                     0xaa
                 }
             }
             2 => {
-                if chip_type == 7 {
+                if chip_type == ChipType::Type7 {
                     0x3c
                 } else {
                     0xda
@@ -644,18 +774,16 @@ impl IcpController {
             return false;
         };
 
-        if chip_type != 1 {
-            self.send_icp_byte(0x46);
-            self.send_icp_byte(0xFE);
-            self.send_icp_byte(0xFF);
-        }
+        self.send_icp_byte(0x46);
+        self.send_icp_byte(0xFE);
+        self.send_icp_byte(0xFF);
 
         self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_L);
         self.send_icp_byte((addr & 0xFF) as u8);
         self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_H);
         self.send_icp_byte(((addr & 0xFF00) >> 8) as u8);
 
-        if chip_type == 4 || chip_type == 7 {
+        if chip_type.has_bank_byte() {
             self.send_icp_byte(icp_cmd::ICP_SET_XPAGE);
             self.send_icp_byte(((addr & 0xFF0000) >> 16) as u8);
         }
@@ -682,6 +810,13 @@ impl IcpController {
         let Some(chip_type) = self.chip_type else {
             return false;
         };
+        if data.is_empty() {
+            return false;
+        }
+        let cmd = if custom_block { 0xa5 } else { 0x6e };
+        if chip_type == ChipType::Type0 {
+            return self.icp_write_region_type0(addr, data, cmd);
+        }
 
         self.icp_select_program_space(chip_type);
 
@@ -689,7 +824,7 @@ impl IcpController {
         self.send_icp_byte((addr & 0xFF) as u8);
         self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_H);
         self.send_icp_byte(((addr & 0xFF00) >> 8) as u8);
-        if chip_type == 4 || chip_type == 7 {
+        if chip_type.has_bank_byte() {
             self.send_icp_byte(icp_cmd::ICP_SET_XPAGE);
             self.send_icp_byte(((addr & 0xFF0000) >> 16) as u8);
         }
@@ -697,13 +832,20 @@ impl IcpController {
         self.send_icp_byte(icp_cmd::ICP_SET_IB_DATA);
         self.send_icp_byte(data[0]);
 
-        // Command byte: 0xa5 for custom region, 0x6e for flash
-        let cmd = if custom_block { 0xa5 } else { 0x6e };
         self.send_icp_byte(cmd);
         self.send_icp_byte(0x15);
         self.send_icp_byte(0x0a);
         self.send_icp_byte(0x09);
         self.send_icp_byte(0x06);
+
+        if data.len() == 1 {
+            self.send_icp_byte(0x00);
+            self.send_icp_byte(0xaa);
+            let echo = self.exchange_icp_byte(0x00);
+            self.send_icp_byte(0x00);
+            return echo == data[0];
+        }
+
         self.send_icp_byte(data[1]);
 
         self.delay_us(10);
@@ -758,6 +900,9 @@ impl IcpController {
         let Some(chip_type) = self.chip_type else {
             return false;
         };
+        if chip_type == ChipType::Type0 {
+            return self.icp_erase_type0(0);
+        }
 
         self.icp_select_erase_space();
 
@@ -765,7 +910,7 @@ impl IcpController {
         self.send_icp_byte(0x00);
         self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_H);
         self.send_icp_byte(0x00);
-        if chip_type == 4 || chip_type == 7 {
+        if chip_type.has_bank_byte() {
             self.send_icp_byte(icp_cmd::ICP_SET_XPAGE);
             self.send_icp_byte(0x00);
         }
@@ -811,6 +956,9 @@ impl IcpController {
         let Some(chip_type) = self.chip_type else {
             return false;
         };
+        if chip_type == ChipType::Type0 {
+            return self.icp_erase_type0(addr);
+        }
 
         self.icp_select_erase_space();
 
@@ -818,7 +966,7 @@ impl IcpController {
         self.send_icp_byte((addr & 0xFF) as u8);
         self.send_icp_byte(icp_cmd::ICP_SET_IB_OFFSET_H);
         self.send_icp_byte(((addr & 0xFF00) >> 8) as u8);
-        if chip_type == 4 || chip_type == 7 {
+        if chip_type.has_bank_byte() {
             self.send_icp_byte(icp_cmd::ICP_SET_XPAGE);
             self.send_icp_byte(((addr & 0xFF0000) >> 16) as u8);
         }
@@ -833,11 +981,10 @@ impl IcpController {
         self.send_icp_byte(0x06);
         self.send_icp_byte(0xff);
 
-        if chip_type == 2 {
-            self.delay.delay_ms(150u8);
-        } else {
-            self.delay.delay_ms(30u8);
-        }
+        self.delay.delay_ms(match chip_type {
+            ChipType::Type2 => 150u8,
+            ChipType::Type0 | ChipType::Type4 | ChipType::Type7 => 30u8,
+        });
 
         self.icp_status_byte() == 0
     }
@@ -920,15 +1067,19 @@ fn main() -> ! {
             }
 
             cmd::CMD_SET_CONFIG => {
-                let chip_type = nb::block!(rx.read()).unwrap_or(0);
-                icp.set_chip_type(chip_type);
-                let _ = nb::block!(tx.write(cmd::RSP_OK));
+                let code = nb::block!(rx.read()).unwrap_or(0xff);
+                if let Some(chip_type) = ChipType::from_code(code) {
+                    icp.set_chip_type(chip_type);
+                    let _ = nb::block!(tx.write(cmd::RSP_OK));
+                } else {
+                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
+                }
             }
 
             cmd::CMD_GET_CONFIG => {
                 if let Some(chip_type) = icp.chip_type {
                     let _ = nb::block!(tx.write(cmd::RSP_DATA));
-                    let _ = nb::block!(tx.write(chip_type));
+                    let _ = nb::block!(tx.write(chip_type as u8));
                 } else {
                     let _ = nb::block!(tx.write(cmd::RSP_ERR));
                 }

@@ -1,31 +1,34 @@
 // Auto-generated from GPT file for SH79F7016
 
-use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};
+use super::{
+    AddressField, ChipType, CodeOptions, CustomBlock, OptionInfo, Options, Part, SectorSize,
+    SecurityLevel, SecurityRecordFormat, Voltage,
+};
 use hex_literal::hex;
 use indexmap::IndexMap;
 
 pub const PART: Part = Part {
     part_number: hex!("79f7016000"),
-    chip_type: 0x04,
-    custom_block: 0x04,
-    product_block: 0x01,
+    chip_type: ChipType::Type4,
+    custom_block: CustomBlock::Info2000,
     flash_size: 131072,
     eeprom_size: 4096,
-    default_code_options: &hex!("00000080"),
-    code_option_mask: &hex!("0000003d"),
+    code_options: CodeOptions::Four {
+        defaults: hex!("00000080"),
+        mask: hex!("0000003d"),
+    },
     jtag_id: 0x7016,
-    sector_size: 1024,
-    option_byte_count: 4,
-    security_level: 3,
-    bank_type: 1,
-    reset_pin: 0,
+    sector_size: SectorSize::S1024,
+    security_level: SecurityLevel::Level3,
+    bank_type: true,
+    reset_pin: false,
     erase_delay: 0,
     frequency_division: 0,
     writer_capacity: 0x6d7bf,
-    iap: 1,
+    iap: true,
     isp_size: 3072,
     chip_version: 0,
-    part_num_address: 0x0,
+    part_num_address: None,
     customer_id: AddressField { address: 0x2000 },
     operation_number: AddressField { address: 0x2004 },
     customer_option: AddressField { address: 0x2006 },
