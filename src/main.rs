@@ -833,7 +833,7 @@ fn run(cancelled: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
                     ),
                     None => None,
                 };
-            if new_password.is_some() && part.security_level < 2 {
+            if new_password.is_some() && !part.security_level.has_password() {
                 return Err(format!("{} has no customer password", part_name).into());
             }
             let mut flags = 0;

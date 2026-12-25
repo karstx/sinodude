@@ -483,10 +483,73 @@ pub fn format_parsed_options(parsed: &[ParsedOption]) -> String {
     output
 }
 
+/// The programming protocol a part speaks, numbered as in the vendor's part files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChipType {
+    Type0 = 0,
+    Type2 = 2,
+    Type4 = 4,
+    Type7 = 7,
+}
+
+impl ChipType {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Where a part keeps its customer fields, code options and protection record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CustomBlock {
+    /// In code flash, at the addresses the part gives.
+    Code = 0,
+    /// In the last 64 bytes of code flash.
+    CodeEnd = 1,
+    /// In the information block, from 0x0800.
+    Info0800 = 2,
+    /// In the information block, from 0x1000.
+    Info1000 = 3,
+    /// In the information block, from 0x2000.
+    Info2000 = 4,
+}
+
+impl CustomBlock {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Which protection features a part has and how its protection record is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SecurityLevel {
+    Level0 = 0,
+    Level1 = 1,
+    Level2 = 2,
+    Level3 = 3,
+    Level4 = 4,
+    Level5 = 5,
+}
+
+impl SecurityLevel {
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn has_password(self) -> bool {
+        match self {
+            Self::Level0 | Self::Level1 => false,
+            Self::Level2 | Self::Level3 | Self::Level4 | Self::Level5 => true,
+        }
+    }
+}
+
 pub struct Part {
     pub part_number: [u8; 5],
-    pub chip_type: u8,
-    pub custom_block: u8,
+    pub chip_type: ChipType,
+    pub custom_block: CustomBlock,
     pub product_block: u8,
     pub flash_size: usize,
     pub eeprom_size: usize,
@@ -495,7 +558,7 @@ pub struct Part {
     pub jtag_id: u16,
     pub sector_size: usize,
     pub option_byte_count: usize,
-    pub security_level: u8,
+    pub security_level: SecurityLevel,
     pub bank_type: u8,
     /// `.gpt` RESETPIN: the reset line level the programmer holds during entry.
     pub reset_pin: u8,
@@ -590,9 +653,11 @@ impl FlashLayout {
 
 impl Part {
     /// Returns true if options are stored in flash memory.
-    /// custom_block values 2, 3, 4 are NOT in flash; all others ARE in flash.
     pub fn options_in_flash(&self) -> bool {
-        !matches!(self.custom_block, 2..=4)
+        match self.custom_block {
+            CustomBlock::Code | CustomBlock::CodeEnd => true,
+            CustomBlock::Info0800 | CustomBlock::Info1000 | CustomBlock::Info2000 => false,
+        }
     }
 
     /// Returns the region for reading options.
@@ -619,9 +684,11 @@ impl Part {
     /// Where the part keeps its SSP inhibit setting, if it has one.
     pub fn ssp_inhibit(&self) -> SspInhibit {
         match self.security_level {
-            3 | 5 => SspInhibit::Flag,
-            4 => SspInhibit::PerGroup,
-            _ => SspInhibit::None,
+            SecurityLevel::Level0 | SecurityLevel::Level1 | SecurityLevel::Level2 => {
+                SspInhibit::None
+            }
+            SecurityLevel::Level3 | SecurityLevel::Level5 => SspInhibit::Flag,
+            SecurityLevel::Level4 => SspInhibit::PerGroup,
         }
     }
 
@@ -631,7 +698,7 @@ impl Part {
 
     /// The boot (ISP) and data EEPROM sizes a ChipType 7 part takes from option byte 7, in bytes.
     pub fn option_area_sizes(&self, options: &[u8]) -> Option<(usize, usize)> {
-        if self.chip_type != 7 || self.jtag_id == 0x3213 || options.len() < 8 {
+        if self.chip_type != ChipType::Type7 || self.jtag_id == 0x3213 || options.len() < 8 {
             return None;
         }
         let size = |nibble: u8, unit: usize| match nibble {
@@ -646,7 +713,7 @@ impl Part {
     /// Flash the code may use. Parts with custom block 1 keep their option fields in the last 64
     /// bytes of flash.
     pub fn code_size(&self) -> usize {
-        if self.custom_block == 1 {
+        if self.custom_block == CustomBlock::CodeEnd {
             self.flash_size - 0x40
         } else {
             self.flash_size
@@ -678,14 +745,13 @@ impl Part {
 
     /// Returns the security region length for this part.
     pub fn sectors_per_protect_bit(&self) -> usize {
-        if self.security_level == 3 {
+        if self.security_level == SecurityLevel::Level3 {
             return 4;
         }
         match self.chip_type {
-            0 | 1 => 1,
-            2 => 2,
-            7 => 8,
-            _ => 2,
+            ChipType::Type0 => 1,
+            ChipType::Type2 | ChipType::Type4 => 2,
+            ChipType::Type7 => 8,
         }
     }
 
@@ -729,7 +795,7 @@ impl Part {
                 nibble |= 0b0011;
             }
             if w {
-                nibble |= if self.security_level == 4 {
+                nibble |= if self.security_level == SecurityLevel::Level4 {
                     0b1000
                 } else {
                     0b1100
@@ -765,7 +831,7 @@ impl Part {
             };
             let nibble = (byte >> (bit % 8)) & 0x0f;
             read_protect[group] = nibble & 0b0001 != 0;
-            write_protect[group] = if self.security_level == 4 {
+            write_protect[group] = if self.security_level == SecurityLevel::Level4 {
                 nibble & 0b1000 != 0
             } else {
                 nibble & 0b0100 != 0
@@ -1240,7 +1306,7 @@ mod protection_tests {
     #[test]
     fn sh68f90a_protect_all_matches_validated_record() {
         let part = &sh68f90a::PART;
-        assert_eq!(part.security_level, 4);
+        assert_eq!(part.security_level, SecurityLevel::Level4);
         assert_eq!(part.sectors_per_protect_bit(), 8);
         assert_eq!(part.protect_group_count(), 16);
 
@@ -1379,7 +1445,7 @@ mod protection_tests {
     #[test]
     fn security_level_3_overrides_chip_type_granularity() {
         for part in PARTS.values() {
-            if part.security_level == 3 {
+            if part.security_level == SecurityLevel::Level3 {
                 assert_eq!(part.sectors_per_protect_bit(), 4, "{:?}", part.part_number);
             }
         }

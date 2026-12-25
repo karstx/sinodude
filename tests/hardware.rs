@@ -5,7 +5,7 @@ mod ihex;
 #[path = "../src/parts/mod.rs"]
 mod parts;
 
-use parts::{Part, SecurityRecordFormat, SspInhibit, PARTS};
+use parts::{Part, SecurityLevel, SecurityRecordFormat, SspInhibit, PARTS};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -292,7 +292,7 @@ fn detect(bench: &mut Bench) -> Result<(), String> {
             .ok_or_else(|| format!("could not talk to the target:\n{}", tail(&out.text, 8)))?;
         let mut same_id: Vec<&'static str> = PARTS
             .entries()
-            .filter(|(_, p)| p.jtag_id == id && matches!(p.custom_block, 2..=4))
+            .filter(|(_, p)| p.jtag_id == id && !p.options_in_flash())
             .map(|(k, _)| *k)
             .collect();
         same_id.sort();
@@ -990,7 +990,7 @@ fn protection_checks(s: &mut Suite) {
                     &hex_arg(start + sector),
                 ],
             );
-            if bench.part.security_level == 4 {
+            if bench.part.security_level == SecurityLevel::Level4 {
                 expect(
                     !out.ok,
                     "programming was accepted on a write-protected part",
@@ -1092,7 +1092,7 @@ fn protection_checks(s: &mut Suite) {
         },
     );
 
-    if s.bench.part.security_level < 2 {
+    if !s.bench.part.security_level.has_password() {
         s.check(
             "a part without a password refuses --password",
             |bench, _| {

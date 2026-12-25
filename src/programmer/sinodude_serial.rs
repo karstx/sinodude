@@ -1,8 +1,8 @@
 use super::super::parts::{
     find_parts_by_jtag_id, find_parts_by_part_number, format_parsed_options, hex_string,
-    parse_code_options, Part, Region, SecurityRecordFormat, Voltage, BOOT_ROM_LOCKED,
-    PROTECTION_FLAG_OFFSET, PROTECTION_PASSWORD_LEN, PROTECTION_PASSWORD_OFFSET,
-    PROTECTION_RECORD_LEN,
+    parse_code_options, ChipType, CustomBlock, Part, Region, SecurityLevel, SecurityRecordFormat,
+    Voltage, BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET, PROTECTION_PASSWORD_LEN,
+    PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
 };
 use super::Protection;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -49,18 +49,18 @@ mod cmd {
     pub const RSP_DATA: u8 = 0x01;
 }
 
-fn erase_opcode_desc(mode: u8, chip_type: u8) -> &'static str {
+fn erase_opcode_desc(mode: u8, chip_type: ChipType) -> &'static str {
     match mode {
         0 => "0xe6 sector",
         1 => {
-            if chip_type == 7 {
+            if chip_type == ChipType::Type7 {
                 "0x4b mass"
             } else {
                 "0xaa mass"
             }
         }
         2 => {
-            if chip_type == 7 {
+            if chip_type == ChipType::Type7 {
                 "0x3c protected mass"
             } else {
                 "0xda protected mass"
@@ -100,8 +100,6 @@ pub enum SinodudeSerialProgrammerError {
     CustomRegionWriteFailed(u32),
     #[error("Write failed at address {0:#x}")]
     WriteFailed(u32),
-    #[error("Writing the boot ROM needs programmer firmware 4.1 or later (this one is 4.{0})")]
-    BootRomFirmware(u8),
     #[error("Verification failed at address {0:#x}")]
     VerificationFailed(u32),
     #[error("Firmware version mismatch: expected major version {expected}, got {actual}")]
@@ -121,8 +119,11 @@ pub enum SinodudeSerialProgrammerError {
         expected: u8,
         mask: u8,
     },
-    #[error("Writing security bits is only supported for security_level 4 and chip_type 0x07 (got security_level {security_level}, chip_type {chip_type:#04x})")]
-    UnsupportedSecurityWrite { security_level: u8, chip_type: u8 },
+    #[error("Writing security bits is only supported for security level 4 and chip type 7 (got {security_level:?}, {chip_type:?})")]
+    UnsupportedSecurityWrite {
+        security_level: SecurityLevel,
+        chip_type: ChipType,
+    },
     #[error("Custom region verification failed at address {addr:#x}: expected {expected:02x?}, got {actual:02x?}")]
     CustomRegionVerificationFailed {
         addr: u32,
@@ -165,7 +166,6 @@ pub struct SinodudeSerialProgrammer {
     stored_customer_id: Option<[u8; 4]>,
     stored_operation_number: Option<[u8; 2]>,
     stored_customer_option: Option<Vec<u8>>,
-    firmware_minor: u8,
     stored_security: Option<Vec<u8>>,
     stored_serial_number: Option<[u8; 4]>,
 }
@@ -216,7 +216,6 @@ impl SinodudeSerialProgrammer {
             stored_customer_id: None,
             stored_operation_number: None,
             stored_customer_option: None,
-            firmware_minor: 0,
             stored_security: None,
             stored_serial_number: None,
         })
@@ -324,8 +323,7 @@ impl SinodudeSerialProgrammer {
     }
 
     pub fn check_version(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
-        let (major, minor) = self.get_version()?;
-        self.firmware_minor = minor;
+        let (major, _minor) = self.get_version()?;
 
         if major != EXPECTED_VERSION_MAJOR {
             return Err(SinodudeSerialProgrammerError::VersionMismatch {
@@ -400,10 +398,10 @@ impl SinodudeSerialProgrammer {
 
     pub fn set_config(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
         self.send_command(cmd::CMD_SET_CONFIG)?;
-        self.send_bytes(&[self.chip_type.chip_type])?;
+        self.send_bytes(&[self.chip_type.chip_type.code()])?;
         self.expect_ok()?;
         debug!(
-            "Configuration set for chip type: {:#04x}",
+            "Configuration set for chip type: {:?}",
             self.chip_type.chip_type
         );
         Ok(())
@@ -454,7 +452,7 @@ impl SinodudeSerialProgrammer {
 
     pub fn get_part_number(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
         // These parts keep their fields in flash and carry no part number to check.
-        if self.chip_type.custom_block == 1 {
+        if self.chip_type.custom_block == CustomBlock::CodeEnd {
             return Ok(());
         }
         let custom_block_addr = self.product_block_addr()?;
@@ -942,7 +940,7 @@ impl SinodudeSerialProgrammer {
 
         if protected {
             vec![2, 1]
-        } else if self.non_default_option_bits && self.chip_type.chip_type == 7 {
+        } else if self.non_default_option_bits && self.chip_type.chip_type == ChipType::Type7 {
             vec![5, 1]
         } else {
             vec![1, 2]
@@ -1306,7 +1304,9 @@ impl SinodudeSerialProgrammer {
 
     pub fn write_security(&mut self, data: &[u8]) -> Result<(), SinodudeSerialProgrammerError> {
         // Only security_level 4 and chip_type 0x07 are supported for writing security
-        if self.chip_type.security_level != 4 || self.chip_type.chip_type != 0x07 {
+        if self.chip_type.security_level != SecurityLevel::Level4
+            || self.chip_type.chip_type != ChipType::Type7
+        {
             return Err(SinodudeSerialProgrammerError::UnsupportedSecurityWrite {
                 security_level: self.chip_type.security_level,
                 chip_type: self.chip_type.chip_type,
@@ -1541,12 +1541,6 @@ impl SinodudeSerialProgrammer {
         data: &[u8],
         lock: bool,
     ) -> Result<(), SinodudeSerialProgrammerError> {
-        // Older firmware crashes on the one-byte write that unlocks the boot ROM.
-        if self.firmware_minor < 1 {
-            return Err(SinodudeSerialProgrammerError::BootRomFirmware(
-                self.firmware_minor,
-            ));
-        }
         eprintln!(
             "Writing {} bytes to the boot ROM at {:#x}...",
             data.len(),

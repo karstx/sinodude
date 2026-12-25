@@ -339,10 +339,12 @@ fn parse_gpt_content(content: &str) -> Result<PartDefinition, GptError> {
     let int_field = |key: &str| -> u32 {
         fields
             .get(key)
-            .and_then(|s| match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => s.parse::<f64>().ok().map(|v| v.round() as u32),
-            })
+            .and_then(
+                |s| match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => s.parse::<f64>().ok().map(|v| v.round() as u32),
+                },
+            )
             .unwrap_or(0)
     };
     let reset_pin = int_field("RESETPIN") as u8;
@@ -444,10 +446,10 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
     ));
     if part.options.is_empty() {
         output
-            .push_str("use super::{AddressField, Options, Part, SecurityRecordFormat, Voltage};\n");
+            .push_str("use super::{AddressField, ChipType, CustomBlock, Options, Part, SecurityLevel, SecurityRecordFormat, Voltage};\n");
     } else {
         output.push_str(
-            "use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};\n",
+            "use super::{AddressField, ChipType, CustomBlock, OptionInfo, Options, Part, SecurityLevel, SecurityRecordFormat, Voltage};\n",
         );
     }
     output.push_str("use hex_literal::hex;\n");
@@ -459,8 +461,14 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
         "    part_number: hex!(\"{}\"),\n",
         part_number_bytes
     ));
-    output.push_str(&format!("    chip_type: 0x{:02x},\n", part.chip_type));
-    output.push_str(&format!("    custom_block: 0x{:02x},\n", part.custom_block));
+    output.push_str(&format!(
+        "    chip_type: ChipType::{},\n",
+        chip_type_variant(part.chip_type).unwrap()
+    ));
+    output.push_str(&format!(
+        "    custom_block: CustomBlock::{},\n",
+        custom_block_variant(part.custom_block).unwrap()
+    ));
     output.push_str(&format!(
         "    product_block: 0x{:02x},\n",
         part.product_block
@@ -481,7 +489,10 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
         "    option_byte_count: {},\n",
         part.option_byte_count
     ));
-    output.push_str(&format!("    security_level: {},\n", part.security_level));
+    output.push_str(&format!(
+        "    security_level: SecurityLevel::{},\n",
+        security_level_variant(part.security_level).unwrap()
+    ));
     output.push_str(&format!("    bank_type: {},\n", part.bank_type));
     output.push_str(&format!("    reset_pin: {},\n", part.reset_pin));
     output.push_str(&format!("    erase_delay: {},\n", part.erase_delay));
@@ -620,6 +631,39 @@ struct Cli {
     decrypt_only: bool,
 }
 
+fn chip_type_variant(chip_type: u8) -> Option<&'static str> {
+    Some(match chip_type {
+        0 => "Type0",
+        2 => "Type2",
+        4 => "Type4",
+        7 => "Type7",
+        _ => return None,
+    })
+}
+
+fn custom_block_variant(custom_block: u8) -> Option<&'static str> {
+    Some(match custom_block {
+        0 => "Code",
+        1 => "CodeEnd",
+        2 => "Info0800",
+        3 => "Info1000",
+        4 => "Info2000",
+        _ => return None,
+    })
+}
+
+fn security_level_variant(security_level: u8) -> Option<&'static str> {
+    Some(match security_level {
+        0 => "Level0",
+        1 => "Level1",
+        2 => "Level2",
+        3 => "Level3",
+        4 => "Level4",
+        5 => "Level5",
+        _ => return None,
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -653,14 +697,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        // Levels above 5 are the vendor's Andes and 32-bit parts, which sinodude cannot program.
-        if part.security_level > 5 {
-            println!("  Skipped: not an 8051 part");
-            continue;
-        }
-        // The vendor's own tool removes its chip type 1 and 6 parts from its list.
-        if part.chip_type == 1 || part.chip_type == 6 {
-            println!("  Skipped: chip type {} is not supported", part.chip_type);
+        // sinodude has no variant for what it cannot program: the vendor's Andes and 32-bit parts
+        // (security levels above 5) and chip types 1 and 6, which the vendor's own tool removes
+        // from its list.
+        if chip_type_variant(part.chip_type).is_none()
+            || custom_block_variant(part.custom_block).is_none()
+            || security_level_variant(part.security_level).is_none()
+        {
+            println!(
+                "  Skipped: unsupported chip type {}, custom block {} or security level {}",
+                part.chip_type, part.custom_block, part.security_level
+            );
             continue;
         }
 

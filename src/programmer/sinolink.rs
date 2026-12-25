@@ -6,10 +6,10 @@
 
 use super::{Project, Protection};
 use crate::parts::{
-    find_parts_by_part_number, hex_string, Part, Region, SecurityRecordFormat, Voltage,
-    BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET, PROTECTION_FLAG_SSP_INHIBIT,
-    PROTECTION_FLAG_ULTRA_SECURITY, PROTECTION_PASSWORD_LEN, PROTECTION_PASSWORD_OFFSET,
-    PROTECTION_RECORD_LEN,
+    find_parts_by_part_number, hex_string, ChipType, CustomBlock, Part, Region, SecurityLevel,
+    SecurityRecordFormat, Voltage, BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET,
+    PROTECTION_FLAG_SSP_INHIBIT, PROTECTION_FLAG_ULTRA_SECURITY, PROTECTION_PASSWORD_LEN,
+    PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use log::debug;
@@ -845,7 +845,7 @@ pub struct ChipView {
     pub code_len: u32,
     pub eeprom_size: u32,
     pub isp_size: u32,
-    pub custom_block: u8,
+    pub custom_block: CustomBlock,
     pub customer_id: u32,
 }
 
@@ -862,7 +862,7 @@ impl ChipView {
         }
         // Bit 16 is a licence setting that is not modelled here.
         wc &= !0x10000;
-        if part.chip_type == 7 {
+        if part.chip_type == ChipType::Type7 {
             wc |= if part.jtag_id == 0x3213 {
                 0x20_0000
             } else {
@@ -871,14 +871,12 @@ impl ChipView {
         }
         // UnitByte is 1 for every 8051 part.
         let mut flash = part.flash_size as u32;
-        if part.custom_block == 1 {
+        if part.custom_block == CustomBlock::CodeEnd {
             flash -= 0x40;
         }
-        let family = if part.chip_type == 8 {
-            3
-        } else if part.custom_block == 1 {
+        let family = if part.custom_block == CustomBlock::CodeEnd {
             1
-        } else if part.chip_type == 7 && part.jtag_id != 0x3213 {
+        } else if part.chip_type == ChipType::Type7 && part.jtag_id != 0x3213 {
             2
         } else {
             0
@@ -920,13 +918,11 @@ impl ChipView {
     /// Customer block: CID, option word 0, security record and S/N.
     pub fn customer_block(&self) -> u32 {
         match self.custom_block {
-            0 => 0,
-            1 => self.code_size,
-            2 => 0x800,
-            3 => 0x1000,
-            4 => 0x2000,
-            6 => self.code_size - 0x20,
-            _ => self.customer_id,
+            CustomBlock::Code => 0,
+            CustomBlock::CodeEnd => self.code_size,
+            CustomBlock::Info0800 => 0x800,
+            CustomBlock::Info1000 => 0x1000,
+            CustomBlock::Info2000 => 0x2000,
         }
     }
 
@@ -1239,10 +1235,10 @@ pub fn build_block(
         _ => 0,
     };
     b[E2_AREA] = u8::from(project.eeprom_area);
-    b[CUSTOM_BLOCK] = part.custom_block;
+    b[CUSTOM_BLOCK] = part.custom_block.code();
     b[RESET_PIN] = part.reset_pin;
     b[USE_RESET_PIN] = u8::from(settings.use_reset_pin);
-    b[CHIP_TYPE] = part.chip_type;
+    b[CHIP_TYPE] = part.chip_type.code();
     // The integer JTAG ID reads 161B back as 161A.
     let jtag = if part.jtag_id == 0x161b {
         0x161a
@@ -1259,7 +1255,7 @@ pub fn build_block(
     put32(&mut b, CRC32_LEN, chip.code_len);
     put32(&mut b, CODE_LEN_COPY, chip.code_len);
     put32(&mut b, E2_SIZE_COPY, chip.eeprom_size);
-    b[SECURITY_LEVEL] = part.security_level;
+    b[SECURITY_LEVEL] = part.security_level.code();
     b[POWER] = settings.power.param();
     b[POWER_ON_TIME] = settings.power_on_time;
     b[POWER_ON_TIME_LESS_2] = settings.power_on_time.wrapping_sub(2);
@@ -1291,15 +1287,7 @@ pub fn build_block(
         b[OPTION_BYTE_COUNT] = part.option_byte_count as u8;
         b[OPTIONS..OPTIONS + 8].copy_from_slice(&options);
     }
-    let sectors_per_unit = if part.security_level == 3 {
-        4
-    } else {
-        match part.chip_type {
-            0 | 1 => 1,
-            7 => 8,
-            _ => 2,
-        }
-    };
+    let sectors_per_unit = part.sectors_per_protect_bit() as u32;
     let units = sectors.div_ceil(sectors_per_unit) as usize;
     for k in 0..units {
         let lock = project.read_protect.get(k).copied().unwrap_or(false);
@@ -1313,7 +1301,7 @@ pub fn build_block(
         set(4 * k + 1, lock);
         set(
             4 * k + 2,
-            if part.security_level == 4 {
+            if part.security_level == SecurityLevel::Level4 {
                 project.ssp_inhibit.get(k).copied().unwrap_or(false)
             } else {
                 inhibit
@@ -1425,11 +1413,6 @@ impl SinoLinkProgrammer {
         settings.power.check(part)?;
         if settings.link == Link::SingleWire && part.writer_capacity & 0x80000 == 0 {
             return Err(SinoLinkError::NoSingleWire(name.to_uppercase()));
-        }
-        if part.chip_type >= 0x20 {
-            return Err(SinoLinkError::Unsupported(
-                "only 8051 parts are driven through the SinoLink so far",
-            ));
         }
         let link = SinoLink::open()?;
         Ok(Self {

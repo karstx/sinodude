@@ -1,13 +1,16 @@
 // Auto-generated from GPT file for SH39F323A
 
-use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};
+use super::{
+    AddressField, ChipType, CustomBlock, OptionInfo, Options, Part, SecurityLevel,
+    SecurityRecordFormat, Voltage,
+};
 use hex_literal::hex;
 use indexmap::IndexMap;
 
 pub const PART: Part = Part {
     part_number: hex!("39f323a000"),
-    chip_type: 0x07,
-    custom_block: 0x03,
+    chip_type: ChipType::Type7,
+    custom_block: CustomBlock::Info1000,
     product_block: 0x01,
     flash_size: 65536,
     eeprom_size: 4096,
@@ -16,7 +19,7 @@ pub const PART: Part = Part {
     jtag_id: 0x6441,
     sector_size: 512,
     option_byte_count: 8,
-    security_level: 4,
+    security_level: SecurityLevel::Level4,
     bank_type: 1,
     reset_pin: 0,
     erase_delay: 0,

@@ -1,13 +1,16 @@
 // Auto-generated from GPT file for SH79F2203A
 
-use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};
+use super::{
+    AddressField, ChipType, CustomBlock, OptionInfo, Options, Part, SecurityLevel,
+    SecurityRecordFormat, Voltage,
+};
 use hex_literal::hex;
 use indexmap::IndexMap;
 
 pub const PART: Part = Part {
     part_number: hex!("79f2203000"),
-    chip_type: 0x07,
-    custom_block: 0x03,
+    chip_type: ChipType::Type7,
+    custom_block: CustomBlock::Info1000,
     product_block: 0x01,
     flash_size: 64512,
     eeprom_size: 1024,
@@ -16,7 +19,7 @@ pub const PART: Part = Part {
     jtag_id: 0x3213,
     sector_size: 512,
     option_byte_count: 4,
-    security_level: 4,
+    security_level: SecurityLevel::Level4,
     bank_type: 1,
     reset_pin: 0,
     erase_delay: 0,

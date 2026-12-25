@@ -1,13 +1,16 @@
 // Auto-generated from GPT file for SH79F089
 
-use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};
+use super::{
+    AddressField, ChipType, CustomBlock, OptionInfo, Options, Part, SecurityLevel,
+    SecurityRecordFormat, Voltage,
+};
 use hex_literal::hex;
 use indexmap::IndexMap;
 
 pub const PART: Part = Part {
     part_number: hex!("79f0890000"),
-    chip_type: 0x02,
-    custom_block: 0x02,
+    chip_type: ChipType::Type2,
+    custom_block: CustomBlock::Info0800,
     product_block: 0x01,
     flash_size: 8192,
     eeprom_size: 1024,
@@ -16,7 +19,7 @@ pub const PART: Part = Part {
     jtag_id: 0x166a,
     sector_size: 1024,
     option_byte_count: 4,
-    security_level: 2,
+    security_level: SecurityLevel::Level2,
     bank_type: 1,
     reset_pin: 0,
     erase_delay: 0,

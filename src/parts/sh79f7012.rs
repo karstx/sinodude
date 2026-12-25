@@ -1,13 +1,16 @@
 // Auto-generated from GPT file for SH79F7012
 
-use super::{AddressField, OptionInfo, Options, Part, SecurityRecordFormat, Voltage};
+use super::{
+    AddressField, ChipType, CustomBlock, OptionInfo, Options, Part, SecurityLevel,
+    SecurityRecordFormat, Voltage,
+};
 use hex_literal::hex;
 use indexmap::IndexMap;
 
 pub const PART: Part = Part {
     part_number: hex!("79f7012000"),
-    chip_type: 0x04,
-    custom_block: 0x04,
+    chip_type: ChipType::Type4,
+    custom_block: CustomBlock::Info2000,
     product_block: 0x01,
     flash_size: 131072,
     eeprom_size: 4096,
@@ -16,7 +19,7 @@ pub const PART: Part = Part {
     jtag_id: 0x7012,
     sector_size: 1024,
     option_byte_count: 4,
-    security_level: 3,
+    security_level: SecurityLevel::Level3,
     bank_type: 1,
     reset_pin: 0,
     erase_delay: 0,
