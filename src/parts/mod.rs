@@ -364,9 +364,22 @@ impl std::fmt::Display for Voltage {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AddressField {
-    pub address: u32,
+/// Where a part keeps its customer fields, as its definition gives them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomerFields {
+    pub customer_id: u32,
+    pub operation_number: u32,
+    pub customer_option: u32,
+    pub security: u32,
+    pub serial_number: u32,
+}
+
+impl CustomerFields {
+    /// The information block byte that locks the boot ROM. A whole-chip erase mode 2 leaves it
+    /// locked; writing 0 in the same session opens the boot ROM for writing and reading.
+    pub const fn boot_rom_lock(&self) -> u32 {
+        self.customer_id + 0x100
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -632,11 +645,8 @@ pub struct Part {
     pub chip_version: u32,
     /// `.gpt` PartNumAddress.
     pub part_num_address: Option<u32>,
-    pub customer_id: AddressField,
-    pub operation_number: AddressField,
-    pub customer_option: AddressField,
-    pub security: AddressField,
-    pub serial_number: AddressField,
+    /// `None` on a part whose definition gives no field addresses.
+    pub fields: Option<CustomerFields>,
     pub compatible_voltages: &'static [Voltage],
     pub options: fn() -> Options,
     pub security_record_format: SecurityRecordFormat,
@@ -746,10 +756,6 @@ impl Part {
             SecurityLevel::Level3 | SecurityLevel::Level5 => SspInhibit::Flag,
             SecurityLevel::Level4 => SspInhibit::PerGroup,
         }
-    }
-
-    pub fn boot_rom_lock_addr(&self) -> u32 {
-        self.customer_id.address + 0x100
     }
 
     /// The boot (ISP) and data EEPROM sizes a ChipType 7 part takes from option byte 7, in bytes.
@@ -902,10 +908,8 @@ impl Part {
         if self.security_record_format != SecurityRecordFormat::None {
             return self.security_record_format.byte_len();
         }
-        if self.security.address == 0 {
-            return 0;
-        }
-        self.serial_number.address as usize - self.security.address as usize
+        self.fields
+            .map_or(0, |f| (f.serial_number - f.security) as usize)
     }
 
     /// Returns the non-editable default bits for the upper code options (bytes 4+).
@@ -1391,7 +1395,7 @@ mod protection_tests {
     fn boot_rom_sits_below_the_64k_boundary() {
         let part = PARTS.get("sh79f6488").unwrap();
         assert_eq!(part.boot_rom(), Some(0xfc00..0x10000));
-        assert_eq!(part.boot_rom_lock_addr(), 0x1100);
+        assert_eq!(part.fields.unwrap().boot_rom_lock(), 0x1100);
         let small = PARTS.get("sh79f169").unwrap();
         assert_eq!(small.boot_rom(), Some(0xfc00..0x10000));
         assert_eq!(PARTS.get("sh68f90a").unwrap().boot_rom(), None);

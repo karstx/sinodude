@@ -1,7 +1,7 @@
 // Auto-generated from GPT file for SH68F091
 
 use super::{
-    AddressField, ChipType, CodeOptions, CustomBlock, Options, Part, SectorSize, SecurityLevel,
+    ChipType, CodeOptions, CustomBlock, Options, Part, SectorSize, SecurityLevel,
     SecurityRecordFormat, Voltage,
 };
 use hex_literal::hex;
@@ -29,11 +29,7 @@ pub const PART: Part = Part {
     isp_size: 0,
     chip_version: 0,
     part_num_address: Some(0xfefb),
-    customer_id: AddressField { address: 0x0000 },
-    operation_number: AddressField { address: 0x0000 },
-    customer_option: AddressField { address: 0x0000 },
-    security: AddressField { address: 0x0000 },
-    serial_number: AddressField { address: 0x0000 },
+    fields: None,
     compatible_voltages: &[Voltage::V3_3],
     options,
     security_record_format: SecurityRecordFormat::None,

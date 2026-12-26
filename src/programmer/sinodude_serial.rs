@@ -1,8 +1,8 @@
 use super::super::parts::{
     find_parts_by_jtag_id, find_parts_by_part_number, format_parsed_options, hex_string,
-    parse_code_options, ChipType, CustomBlock, Part, Region, SecurityLevel, SecurityRecordFormat,
-    Voltage, BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET, PROTECTION_PASSWORD_LEN,
-    PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
+    parse_code_options, ChipType, CustomBlock, CustomerFields, Part, Region, SecurityLevel,
+    SecurityRecordFormat, Voltage, BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET,
+    PROTECTION_PASSWORD_LEN, PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
 };
 use super::Protection;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -127,6 +127,8 @@ pub enum SinodudeSerialProgrammerError {
     },
     #[error("Using the reset pin needs programmer firmware 4.1 or later (this one is 4.{0})")]
     ResetPinFirmware(u8),
+    #[error("This part's definition gives no customer field addresses, which sinodude needs to program it")]
+    NoCustomerFields,
     #[error("Custom region verification failed at address {addr:#x}: expected {expected:02x?}, got {actual:02x?}")]
     CustomRegionVerificationFailed {
         addr: u32,
@@ -156,6 +158,7 @@ pub enum SinodudeSerialProgrammerError {
 pub struct SinodudeSerialProgrammer {
     port: Box<dyn serialport::SerialPort>,
     chip_type: &'static Part,
+    fields: CustomerFields,
     connected: bool,
     cancelled: Arc<AtomicBool>,
     /// True if code options have non-editable bits that differ from defaults (use 0xc3 erase)
@@ -191,6 +194,9 @@ impl SinodudeSerialProgrammer {
                 .join(", ");
             return Err(SinodudeSerialProgrammerError::UnsupportedVoltage { supported });
         }
+        let fields = chip_type
+            .fields
+            .ok_or(SinodudeSerialProgrammerError::NoCustomerFields)?;
 
         eprintln!("Opening serial port: {}", port_name);
 
@@ -210,6 +216,7 @@ impl SinodudeSerialProgrammer {
         Ok(Self {
             port,
             chip_type,
+            fields,
             connected: false,
             cancelled,
             non_default_option_bits: false,
@@ -471,7 +478,7 @@ impl SinodudeSerialProgrammer {
     }
 
     fn product_block_addr(&self) -> Result<u32, SinodudeSerialProgrammerError> {
-        Ok(self.chip_type.customer_id.address + 0x200)
+        Ok(self.fields.customer_id + 0x200)
     }
 
     pub fn get_part_number(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
@@ -566,7 +573,7 @@ impl SinodudeSerialProgrammer {
     pub fn get_code_options(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
         let region = self.chip_type.options_region();
 
-        let customer_id_addr = self.chip_type.customer_id.address;
+        let customer_id_addr = self.fields.customer_id;
 
         // Read 64 bytes from customer_id address in one transaction
         const REGION_SIZE: usize = 64;
@@ -578,8 +585,8 @@ impl SinodudeSerialProgrammer {
         self.stored_customer_id = Some(customer_id);
 
         // Extract operation_number
-        let field = &self.chip_type.operation_number;
-        let offset = (field.address - customer_id_addr) as usize;
+        let field = self.fields.operation_number;
+        let offset = (field - customer_id_addr) as usize;
         if offset + 2 <= REGION_SIZE {
             let operation_number: [u8; 2] = buffer[offset..offset + 2].try_into().unwrap();
             eprintln!("Operation Number: {}", hex_string(&operation_number));
@@ -587,8 +594,8 @@ impl SinodudeSerialProgrammer {
         }
 
         // Extract security bits
-        let field = &self.chip_type.security;
-        let offset = (field.address - customer_id_addr) as usize;
+        let field = self.fields.security;
+        let offset = (field - customer_id_addr) as usize;
         let security_len = self.chip_type.security_length();
         if security_len > 0 && offset + security_len <= REGION_SIZE {
             let security_bits = buffer[offset..offset + security_len].to_vec();
@@ -620,8 +627,8 @@ impl SinodudeSerialProgrammer {
         }
 
         // Extract serial_number
-        let field = &self.chip_type.serial_number;
-        let offset = (field.address - customer_id_addr) as usize;
+        let field = self.fields.serial_number;
+        let offset = (field - customer_id_addr) as usize;
         if offset + 4 <= REGION_SIZE {
             let serial_number: [u8; 4] = buffer[offset..offset + 4].try_into().unwrap();
             eprintln!("Serial Number: {}", hex_string(&serial_number));
@@ -629,9 +636,9 @@ impl SinodudeSerialProgrammer {
         }
 
         // Extract and handle code options
-        let field = &self.chip_type.customer_option;
+        let field = self.fields.customer_option;
         let option_byte_count = self.chip_type.code_options.count();
-        let offset = (field.address - customer_id_addr) as usize;
+        let offset = (field - customer_id_addr) as usize;
         let first_part_size = 4.min(option_byte_count);
 
         // First part from main buffer
@@ -1074,15 +1081,15 @@ impl SinodudeSerialProgrammer {
     ) -> Result<(), SinodudeSerialProgrammerError> {
         // Blank security region
         {
-            let security = &self.chip_type.security;
+            let security = self.fields.security;
             let security_length = self.chip_type.security_length();
             if security_length > 0 {
                 eprintln!(
                     "Blanking security region at {:#x} ({} bytes)...",
-                    security.address, security_length
+                    security, security_length
                 );
                 let zeros = vec![0u8; security_length];
-                self.write_fields(security.address, &zeros)?;
+                self.write_fields(security, &zeros)?;
                 self.stored_security = Some(zeros);
             }
         }
@@ -1111,7 +1118,7 @@ impl SinodudeSerialProgrammer {
                 part: self.part_label(),
             });
         }
-        let addr = self.chip_type.security.address;
+        let addr = self.fields.security;
         let raw = self.read_region(Region::Custom, addr, PROTECTION_RECORD_LEN)?;
         let (read, write, ssp_inhibit) = self.chip_type.decode_protection_record(&raw);
         Ok(Protection {
@@ -1143,11 +1150,7 @@ impl SinodudeSerialProgrammer {
         }
 
         let existing = self
-            .read_region(
-                Region::Custom,
-                self.chip_type.security.address,
-                PROTECTION_RECORD_LEN,
-            )
+            .read_region(Region::Custom, self.fields.security, PROTECTION_RECORD_LEN)
             .unwrap_or_else(|_| vec![0u8; PROTECTION_RECORD_LEN]);
         let mut password = [0u8; PROTECTION_PASSWORD_LEN];
         if existing.len() >= PROTECTION_PASSWORD_OFFSET + PROTECTION_PASSWORD_LEN {
@@ -1180,9 +1183,9 @@ impl SinodudeSerialProgrammer {
 
         eprintln!(
             "Writing protection record ({} bytes) at {:#x}...",
-            PROTECTION_RECORD_LEN, self.chip_type.security.address
+            PROTECTION_RECORD_LEN, self.fields.security
         );
-        self.write_fields(self.chip_type.security.address, &record)
+        self.write_fields(self.fields.security, &record)
     }
 
     fn part_label(&self) -> String {
@@ -1251,9 +1254,9 @@ impl SinodudeSerialProgrammer {
         &mut self,
         data: &[u8; 4],
     ) -> Result<(), SinodudeSerialProgrammerError> {
-        let field = &self.chip_type.customer_id;
-        eprintln!("Writing customer ID at {:#x}...", field.address);
-        self.write_fields(field.address, data)?;
+        let field = self.fields.customer_id;
+        eprintln!("Writing customer ID at {:#x}...", field);
+        self.write_fields(field, data)?;
         Ok(())
     }
 
@@ -1261,9 +1264,9 @@ impl SinodudeSerialProgrammer {
         &mut self,
         data: &[u8; 2],
     ) -> Result<(), SinodudeSerialProgrammerError> {
-        let field = &self.chip_type.operation_number;
-        eprintln!("Writing operation number at {:#x}...", field.address);
-        self.write_fields(field.address, data)?;
+        let field = self.fields.operation_number;
+        eprintln!("Writing operation number at {:#x}...", field);
+        self.write_fields(field, data)?;
         Ok(())
     }
 
@@ -1303,8 +1306,8 @@ impl SinodudeSerialProgrammer {
         }
 
         {
-            let field = &self.chip_type.customer_option;
-            // Split write: first 4 bytes to customer_option.address, rest to 0x1100
+            let field = self.fields.customer_option;
+            // Split write: first 4 bytes to the customer option field, rest to 0x1100
             // Write second region first, then the first region
             let first_part_size = 4.min(data.len());
             let second_part_size = data.len().saturating_sub(4);
@@ -1319,9 +1322,9 @@ impl SinodudeSerialProgrammer {
 
             eprintln!(
                 "Writing customer option ({} bytes) at {:#x}...",
-                first_part_size, field.address
+                first_part_size, field
             );
-            self.write_fields(field.address, &data[..first_part_size])?;
+            self.write_fields(field, &data[..first_part_size])?;
         }
         Ok(())
     }
@@ -1337,9 +1340,9 @@ impl SinodudeSerialProgrammer {
             });
         }
 
-        let field = &self.chip_type.security;
-        eprintln!("Writing security at {:#x}...", field.address);
-        self.write_fields(field.address, data)?;
+        let field = self.fields.security;
+        eprintln!("Writing security at {:#x}...", field);
+        self.write_fields(field, data)?;
         Ok(())
     }
 
@@ -1347,9 +1350,9 @@ impl SinodudeSerialProgrammer {
         &mut self,
         data: &[u8; 4],
     ) -> Result<(), SinodudeSerialProgrammerError> {
-        let field = &self.chip_type.serial_number;
-        eprintln!("Writing serial number at {:#x}...", field.address);
-        self.write_fields(field.address, data)?;
+        let field = self.fields.serial_number;
+        eprintln!("Writing serial number at {:#x}...", field);
+        self.write_fields(field, data)?;
         Ok(())
     }
 
@@ -1365,7 +1368,7 @@ impl SinodudeSerialProgrammer {
         serial_number: Option<&[u8; 4]>,
         use_stored_defaults: bool,
     ) -> Result<(), SinodudeSerialProgrammerError> {
-        let customer_id_addr = self.chip_type.customer_id.address;
+        let customer_id_addr = self.fields.customer_id;
 
         const REGION_SIZE: usize = 64;
         let mut buffer = [0u8; REGION_SIZE];
@@ -1393,8 +1396,8 @@ impl SinodudeSerialProgrammer {
             };
             let data = operation_number.or(stored);
             if let Some(data) = data {
-                let field = &self.chip_type.operation_number;
-                let offset = (field.address - customer_id_addr) as usize;
+                let field = self.fields.operation_number;
+                let offset = (field - customer_id_addr) as usize;
                 if offset + 2 <= REGION_SIZE {
                     buffer[offset..offset + 2].copy_from_slice(data);
                 }
@@ -1410,8 +1413,8 @@ impl SinodudeSerialProgrammer {
                 None
             };
             let data = customer_option.or(stored);
-            let field = &self.chip_type.customer_option;
-            let offset = (field.address - customer_id_addr) as usize;
+            let field = self.fields.customer_option;
+            let offset = (field - customer_id_addr) as usize;
 
             if let Some(data) = data {
                 // First 4 bytes go to the buffer at customer_option offset
@@ -1434,8 +1437,8 @@ impl SinodudeSerialProgrammer {
                 None
             };
             if let Some(data) = security.or(stored) {
-                let field = &self.chip_type.security;
-                let offset = (field.address - customer_id_addr) as usize;
+                let field = self.fields.security;
+                let offset = (field - customer_id_addr) as usize;
                 let len = data.len().min(REGION_SIZE - offset);
                 if offset < REGION_SIZE {
                     buffer[offset..offset + len].copy_from_slice(&data[..len]);
@@ -1451,8 +1454,8 @@ impl SinodudeSerialProgrammer {
             };
             let data = serial_number.or(stored);
             if let Some(data) = data {
-                let field = &self.chip_type.serial_number;
-                let offset = (field.address - customer_id_addr) as usize;
+                let field = self.fields.serial_number;
+                let offset = (field - customer_id_addr) as usize;
                 if offset + 4 <= REGION_SIZE {
                     buffer[offset..offset + 4].copy_from_slice(data);
                 }
@@ -1570,19 +1573,19 @@ impl SinodudeSerialProgrammer {
             data.len(),
             addr
         );
-        self.write_custom_region(self.chip_type.boot_rom_lock_addr(), &[0])?;
+        self.write_custom_region(self.fields.boot_rom_lock(), &[0])?;
         for (i, chunk) in data.chunks(0x100).enumerate() {
             self.write_custom_region(addr + (i * 0x100) as u32, chunk)?;
         }
         if lock {
             eprintln!("Locking the boot ROM...");
-            self.write_custom_region(self.chip_type.boot_rom_lock_addr(), &[BOOT_ROM_LOCKED])?;
+            self.write_custom_region(self.fields.boot_rom_lock(), &[BOOT_ROM_LOCKED])?;
         }
         Ok(())
     }
 
     pub fn read_boot_rom_lock(&mut self) -> Result<u8, SinodudeSerialProgrammerError> {
-        let lock = self.read_region(Region::Custom, self.chip_type.boot_rom_lock_addr(), 1)?;
+        let lock = self.read_region(Region::Custom, self.fields.boot_rom_lock(), 1)?;
         Ok(lock[0])
     }
 

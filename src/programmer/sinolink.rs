@@ -6,8 +6,8 @@
 
 use super::{Project, Protection};
 use crate::parts::{
-    find_parts_by_part_number, hex_string, ChipType, CustomBlock, Part, Region, SecurityLevel,
-    SecurityRecordFormat, Voltage, BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET,
+    find_parts_by_part_number, hex_string, ChipType, CustomBlock, CustomerFields, Part, Region,
+    SecurityLevel, SecurityRecordFormat, Voltage, BOOT_ROM_LOCKED, PROTECTION_FLAG_OFFSET,
     PROTECTION_FLAG_SSP_INHIBIT, PROTECTION_FLAG_ULTRA_SECURITY, PROTECTION_PASSWORD_LEN,
     PROTECTION_PASSWORD_OFFSET, PROTECTION_RECORD_LEN,
 };
@@ -854,7 +854,7 @@ impl ChipView {
     pub fn new(part: &Part, options: &[u8; 8]) -> Self {
         // Apply the descriptor's load-time capacity patches.
         let mut wc = part.writer_capacity;
-        if part.security.address == 0 {
+        if part.fields.is_none_or(|f| f.security == 0) {
             wc &= !0x10;
         }
         if part.part_num_address.is_some() {
@@ -889,7 +889,7 @@ impl ChipView {
             eeprom_size: part.eeprom_size as u32,
             isp_size: part.isp_size,
             custom_block: part.custom_block,
-            customer_id: part.customer_id.address,
+            customer_id: part.fields.map_or(0, |f| f.customer_id),
         };
         if let Some((isp, e2)) = part.option_area_sizes(options) {
             let c = part.flash_layout(options).code_end as u32;
@@ -1389,6 +1389,7 @@ const VERIFY_READS: usize = 5;
 pub struct SinoLinkProgrammer {
     link: SinoLink,
     part: &'static Part,
+    fields: CustomerFields,
     name: &'static str,
     settings: Settings,
     cancelled: Arc<AtomicBool>,
@@ -1415,10 +1416,14 @@ impl SinoLinkProgrammer {
         if settings.link == Link::SingleWire && part.writer_capacity & 0x80000 == 0 {
             return Err(SinoLinkError::NoSingleWire(name.to_uppercase()));
         }
+        let fields = part.fields.ok_or(SinoLinkError::Unsupported(
+            "this part's definition gives no customer field addresses, which sinodude needs to program it",
+        ))?;
         let link = SinoLink::open()?;
         Ok(Self {
             link,
             part,
+            fields,
             name,
             settings,
             cancelled,
@@ -1539,19 +1544,19 @@ impl SinoLinkProgrammer {
         let Some(custom) = &self.stored_custom else {
             return;
         };
-        let base = self.part.customer_id.address;
+        let base = self.fields.customer_id;
         let field = |addr: u32, len: usize| -> Option<&[u8]> {
             let off = (addr - base) as usize;
             custom.get(off..off + len)
         };
-        if let Some(v) = field(self.part.customer_id.address, 4) {
+        if let Some(v) = field(self.fields.customer_id, 4) {
             eprintln!("Customer ID: {}", hex_string(v));
         }
-        if let Some(v) = field(self.part.operation_number.address, 2) {
+        if let Some(v) = field(self.fields.operation_number, 2) {
             eprintln!("Operation Number: {}", hex_string(v));
         }
         let security_len = self.part.security_length();
-        if let Some(v) = field(self.part.security.address, security_len) {
+        if let Some(v) = field(self.fields.security, security_len) {
             if self.part.security_record_format == SecurityRecordFormat::Record19 {
                 let (read, write, _) = self.part.decode_protection_record(v);
                 let groups = self.part.protect_group_count();
@@ -1568,7 +1573,7 @@ impl SinoLinkProgrammer {
                 }
             }
         }
-        if let Some(v) = field(self.part.serial_number.address, 4) {
+        if let Some(v) = field(self.fields.serial_number, 4) {
             eprintln!("Serial Number: {}", hex_string(v));
         }
         if let Some(options) = self.stored_code_options() {
@@ -1578,9 +1583,9 @@ impl SinoLinkProgrammer {
 
     pub fn stored_code_options(&self) -> Option<Vec<u8>> {
         let custom = self.stored_custom.as_ref()?;
-        let base = self.part.customer_id.address;
+        let base = self.fields.customer_id;
         let count = self.part.code_options.count();
-        let off = (self.part.customer_option.address - base) as usize;
+        let off = (self.fields.customer_option - base) as usize;
         let mut options = custom.get(off..off + count.min(4))?.to_vec();
         if count > 4 {
             options.extend_from_slice(&self.stored_option_word_1?);
@@ -1880,7 +1885,7 @@ impl SinoLinkProgrammer {
             addr
         );
         self.link
-            .write(self.part.boot_rom_lock_addr(), Region::Custom, &[0])?;
+            .write(self.fields.boot_rom_lock(), Region::Custom, &[0])?;
         for (i, chunk) in data.chunks(0x100).enumerate() {
             self.check_cancelled()?;
             let at = addr + (i * 0x100) as u32;
@@ -1891,7 +1896,7 @@ impl SinoLinkProgrammer {
         }
         if lock {
             eprintln!("Locking the boot ROM");
-            let at = self.part.boot_rom_lock_addr();
+            let at = self.fields.boot_rom_lock();
             self.link.write(at, Region::Custom, &[BOOT_ROM_LOCKED])?;
             if self.link.read(at, Region::Custom, 1)? != [BOOT_ROM_LOCKED] {
                 return Err(SinoLinkError::BootRomMismatch(at));
@@ -1903,7 +1908,7 @@ impl SinoLinkProgrammer {
     pub fn read_boot_rom_lock(&mut self) -> Result<u8> {
         let lock = self.read_region(
             Region::Custom,
-            self.part.boot_rom_lock_addr(),
+            self.fields.boot_rom_lock(),
             1,
             "boot ROM lock",
         )?;
@@ -1931,7 +1936,7 @@ impl SinoLinkProgrammer {
         serial_number: Option<&[u8; 4]>,
         use_stored_defaults: bool,
     ) -> Result<()> {
-        let base = self.part.customer_id.address;
+        let base = self.fields.customer_id;
         let stored = self.stored_custom.clone();
         let at = |field_addr: u32| (field_addr - base) as usize;
         let mut buf = [0u8; CUSTOM_FIELDS_REGION];
@@ -1949,12 +1954,12 @@ impl SinoLinkProgrammer {
         for (off, len, given) in [
             (0usize, 4usize, customer_id.map(|v| v.to_vec())),
             (
-                at(self.part.operation_number.address),
+                at(self.fields.operation_number),
                 2,
                 operation_number.map(|v| v.to_vec()),
             ),
             (
-                at(self.part.serial_number.address),
+                at(self.fields.serial_number),
                 4,
                 serial_number.map(|v| v.to_vec()),
             ),
@@ -1967,7 +1972,7 @@ impl SinoLinkProgrammer {
         }
 
         // Only option word 0 lives here; word 1 sits at the customer block + 0x100.
-        let opt_off = at(self.part.customer_option.address);
+        let opt_off = at(self.fields.customer_option);
         if let Some(v) = customer_option
             .map(|v| v.to_vec())
             .or_else(|| stored_slice(opt_off, 4))
@@ -1977,7 +1982,7 @@ impl SinoLinkProgrammer {
         }
 
         if let Some(v) = security {
-            let off = at(self.part.security.address);
+            let off = at(self.fields.security);
             let len = v.len().min(CUSTOM_FIELDS_REGION - off);
             buf[off..off + len].copy_from_slice(&v[..len]);
         }
@@ -2000,7 +2005,7 @@ impl SinoLinkProgrammer {
         }
         let raw = self.read_region(
             Region::Custom,
-            self.part.security.address,
+            self.fields.security,
             PROTECTION_RECORD_LEN,
             "security",
         )?;
@@ -2036,7 +2041,7 @@ impl SinoLinkProgrammer {
         let existing = self
             .read_region(
                 Region::Custom,
-                self.part.security.address,
+                self.fields.security,
                 PROTECTION_RECORD_LEN,
                 "security",
             )
@@ -2072,14 +2077,9 @@ impl SinoLinkProgrammer {
         }
         eprintln!(
             "Writing protection record ({} bytes) at {:#x}",
-            PROTECTION_RECORD_LEN, self.part.security.address
+            PROTECTION_RECORD_LEN, self.fields.security
         );
-        self.write_region(
-            Region::Custom,
-            self.part.security.address,
-            &record,
-            "security",
-        )
+        self.write_region(Region::Custom, self.fields.security, &record, "security")
     }
 
     /// Disconnect: supply off with a discharge pulse; nothing changes on an externally powered
