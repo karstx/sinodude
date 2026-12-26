@@ -32,6 +32,7 @@ AVR-based programmer firmware for SinoWealth 8051 microcontrollers using the ICP
 | D4               | TDI      | Test Data In      |
 | D5               | TCK      | Test Clock        |
 | D6               | POWER    | VCC (via MOSFET)  |
+| D7               | RESET    | Reset pin, only with `--use_reset_pin` |
 | GND              | GND      | Ground            |
 
 ## Power Control Circuit

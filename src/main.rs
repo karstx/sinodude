@@ -97,7 +97,7 @@ fn parse_group_spec(
 fn sinolink_args() -> [Arg; 3] {
     [
         arg!(--power_on_time <N> "SinoLink power-on time, 3..27 (default 3)").required(false),
-        arg!(--use_reset_pin "SinoLink: drive the reset pin during entry and always run a full entry")
+        arg!(--use_reset_pin "Enter programming mode by resetting the target through its reset pin, not by power cycling it. For targets with their own supply")
             .action(clap::ArgAction::SetTrue)
             .required(false),
         arg!(--link <LINK> "SinoLink target link: 4wire (default) or 1wire").required(false),
@@ -396,9 +396,9 @@ fn make_programmer(
             let port = sub
                 .get_one::<String>("port")
                 .ok_or("--port is required for the sinodude-serial programmer")?;
-            Ok(Box::new(SinodudeSerialProgrammer::new(
-                port, part, cancelled,
-            )?))
+            let mut programmer = SinodudeSerialProgrammer::new(port, part, cancelled)?;
+            programmer.set_use_reset_pin(sub.get_flag("use_reset_pin"));
+            Ok(Box::new(programmer))
         }
     }
 }

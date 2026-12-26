@@ -22,7 +22,7 @@ use atmega_hal::{
 
 // Firmware version
 const VERSION_MAJOR: u8 = 4;
-const VERSION_MINOR: u8 = 0;
+const VERSION_MINOR: u8 = 1;
 
 // Serial protocol commands
 mod cmd {
@@ -49,6 +49,7 @@ mod cmd {
     pub const CMD_WRITE_CUSTOM_REGION: u8 = 0x0D;
     pub const CMD_ERASE_EEPROM_PAGE: u8 = 0x0E;
     pub const CMD_SEND_KEY: u8 = 0x0F;
+    pub const CMD_SET_RESET_PIN: u8 = 0x10;
 
     // Response codes
     pub const RSP_OK: u8 = 0x00;
@@ -94,6 +95,7 @@ struct IcpController {
     connected: bool,
     mode: Mode,
     chip_type: Option<ChipType>,
+    reset_active_high: Option<bool>,
 }
 
 /// The programming protocol a part speaks, numbered as the host sends it.
@@ -133,6 +135,7 @@ impl IcpController {
             connected: false,
             mode: Mode::Unset,
             chip_type: None,
+            reset_active_high: None,
         }
     }
 
@@ -145,7 +148,23 @@ impl IcpController {
         self.pins.power.set_low();
     }
 
+    // PD7 (D7), the target's reset line: driven only in a reset-pin session, floating otherwise.
+    fn drive_reset(&mut self, high: bool) {
+        let port = unsafe { &*pac::PORTD::ptr() };
+        port.portd().modify(|r, w| unsafe {
+            w.bits(if high { r.bits() | 0x80 } else { r.bits() & !0x80 })
+        });
+        port.ddrd().modify(|r, w| unsafe { w.bits(r.bits() | 0x80) });
+    }
+
+    fn release_reset(&mut self) {
+        let port = unsafe { &*pac::PORTD::ptr() };
+        port.ddrd().modify(|r, w| unsafe { w.bits(r.bits() & !0x80) });
+        port.portd().modify(|r, w| unsafe { w.bits(r.bits() & !0x80) });
+    }
+
     fn power_off(&mut self) {
+        self.release_reset();
         self.pins.power.set_high();
         // A signal left high back-powers the target through its pins, so it never sees a power-on reset.
         self.pins.tck.set_low();
@@ -201,6 +220,17 @@ impl IcpController {
     }
 
     fn connect(&mut self) -> bool {
+        // With the reset pin the target is reset, not power cycled, so it may have its own supply.
+        if let Some(active_high) = self.reset_active_high {
+            self.power_on();
+            self.drive_reset(active_high);
+            self.tck_high();
+            self.tms_high();
+            self.tdi_high();
+            self.delay.delay_ms(100u8);
+            self.drive_reset(!active_high);
+            return self.enter_icp();
+        }
         // Entry only works from a power cycle, and an aborted session can leave the target powered.
         self.power_off();
         self.delay.delay_ms(250u8);
@@ -1052,6 +1082,12 @@ fn main() -> ! {
                 } else {
                     let _ = nb::block!(tx.write(cmd::RSP_ERR));
                 }
+            }
+
+            cmd::CMD_SET_RESET_PIN => {
+                let flags = nb::block!(rx.read()).unwrap_or(0);
+                icp.reset_active_high = (flags & 1 != 0).then_some(flags & 2 != 0);
+                let _ = nb::block!(tx.write(cmd::RSP_OK));
             }
 
             cmd::CMD_DISCONNECT => {
