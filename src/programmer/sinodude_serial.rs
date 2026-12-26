@@ -42,6 +42,7 @@ mod cmd {
     pub const CMD_WRITE_CUSTOM_REGION: u8 = 0x0D;
     pub const CMD_ERASE_EEPROM_PAGE: u8 = 0x0E;
     pub const CMD_SEND_KEY: u8 = 0x0F;
+    pub const CMD_SET_RESET_PIN: u8 = 0x10;
 
     // Response codes
     pub const RSP_OK: u8 = 0x00;
@@ -124,6 +125,8 @@ pub enum SinodudeSerialProgrammerError {
         security_level: SecurityLevel,
         chip_type: ChipType,
     },
+    #[error("Using the reset pin needs programmer firmware 4.1 or later (this one is 4.{0})")]
+    ResetPinFirmware(u8),
     #[error("Custom region verification failed at address {addr:#x}: expected {expected:02x?}, got {actual:02x?}")]
     CustomRegionVerificationFailed {
         addr: u32,
@@ -162,6 +165,8 @@ pub struct SinodudeSerialProgrammer {
     allow_locked: bool,
     identity_hidden: bool,
     ignore_part_number: bool,
+    use_reset_pin: bool,
+    firmware_minor: u8,
     /// Stored custom fields read from device during init
     stored_customer_id: Option<[u8; 4]>,
     stored_operation_number: Option<[u8; 2]>,
@@ -213,6 +218,8 @@ impl SinodudeSerialProgrammer {
             allow_locked: false,
             identity_hidden: false,
             ignore_part_number: false,
+            use_reset_pin: false,
+            firmware_minor: 0,
             stored_customer_id: None,
             stored_operation_number: None,
             stored_customer_option: None,
@@ -228,6 +235,11 @@ impl SinodudeSerialProgrammer {
 
     /// Downgrade the part-number check to a warning. Needed for a die whose identity record has
     /// been erased, which erase mode 3 (ICP 0x5E) does and no write path can undo.
+    /// Reset the target through its reset pin for entry, in place of a power cycle.
+    pub fn set_use_reset_pin(&mut self, on: bool) {
+        self.use_reset_pin = on;
+    }
+
     pub fn set_ignore_part_number(&mut self, ignore: bool) {
         self.ignore_part_number = ignore;
     }
@@ -323,7 +335,8 @@ impl SinodudeSerialProgrammer {
     }
 
     pub fn check_version(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
-        let (major, _minor) = self.get_version()?;
+        let (major, minor) = self.get_version()?;
+        self.firmware_minor = minor;
 
         if major != EXPECTED_VERSION_MAJOR {
             return Err(SinodudeSerialProgrammerError::VersionMismatch {
@@ -336,6 +349,17 @@ impl SinodudeSerialProgrammer {
     }
 
     pub fn connect(&mut self) -> Result<(), SinodudeSerialProgrammerError> {
+        // The firmware keeps this setting between sessions, so it is sent off as well as on.
+        if self.firmware_minor >= 1 {
+            let flags = u8::from(self.use_reset_pin) | u8::from(self.chip_type.reset_pin) << 1;
+            self.send_command(cmd::CMD_SET_RESET_PIN)?;
+            self.send_bytes(&[flags])?;
+            self.expect_ok()?;
+        } else if self.use_reset_pin {
+            return Err(SinodudeSerialProgrammerError::ResetPinFirmware(
+                self.firmware_minor,
+            ));
+        }
         eprintln!("Connecting to target MCU...");
         self.send_command(cmd::CMD_CONNECT)?;
         self.expect_ok()

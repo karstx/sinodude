@@ -57,6 +57,9 @@ impl Bench {
             args.push("--power".into());
             args.push(power);
         }
+        if env::var("SINODUDE_TEST_USE_RESET_PIN").is_ok_and(|v| v == "1") {
+            args.push("--use_reset_pin".into());
+        }
         args
     }
 
