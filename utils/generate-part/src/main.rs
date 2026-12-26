@@ -433,6 +433,19 @@ fn parse_gpt_content(content: &str) -> Result<PartDefinition, GptError> {
     })
 }
 
+/// A definition with every field address at zero gives none.
+fn has_customer_fields(part: &PartDefinition) -> bool {
+    [
+        &part.customer_id,
+        &part.operation_number,
+        &part.customer_option,
+        &part.security,
+        &part.serial_number,
+    ]
+    .iter()
+    .any(|field| field.address != 0)
+}
+
 fn generate_rust_part_definition(part: &PartDefinition) -> String {
     let part_number_bytes = format_part_number(&part.part_number);
     let default_code_options = format_initial_options(part.initial_option, part.option_byte_count);
@@ -444,14 +457,25 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
         "// Auto-generated from GPT file for {}\n\n",
         part.chip_name
     ));
-    if part.options.is_empty() {
-        output
-            .push_str("use super::{AddressField, ChipType, CodeOptions, CustomBlock, Options, Part, SectorSize, SecurityLevel, SecurityRecordFormat, Voltage};\n");
-    } else {
-        output.push_str(
-            "use super::{AddressField, ChipType, CodeOptions, CustomBlock, OptionInfo, Options, Part, SectorSize, SecurityLevel, SecurityRecordFormat, Voltage};\n",
-        );
+    let mut imports = vec![
+        "ChipType",
+        "CodeOptions",
+        "CustomBlock",
+        "Options",
+        "Part",
+        "SectorSize",
+        "SecurityLevel",
+        "SecurityRecordFormat",
+        "Voltage",
+    ];
+    if has_customer_fields(part) {
+        imports.push("CustomerFields");
     }
+    if !part.options.is_empty() {
+        imports.push("OptionInfo");
+    }
+    imports.sort();
+    output.push_str(&format!("use super::{{{}}};\n", imports.join(", ")));
     output.push_str("use hex_literal::hex;\n");
     output.push_str("use indexmap::IndexMap;\n\n");
 
@@ -506,29 +530,18 @@ fn generate_rust_part_definition(part: &PartDefinition) -> String {
     });
 
     // Address fields
-    fn format_address_field(addr: &AddressField) -> String {
-        format!("AddressField {{ address: 0x{:04x} }}", addr.address)
+    if has_customer_fields(part) {
+        output.push_str(&format!(
+            "    fields: Some(CustomerFields {{\n        customer_id: 0x{:04x},\n        operation_number: 0x{:04x},\n        customer_option: 0x{:04x},\n        security: 0x{:04x},\n        serial_number: 0x{:04x},\n    }}),\n",
+            part.customer_id.address,
+            part.operation_number.address,
+            part.customer_option.address,
+            part.security.address,
+            part.serial_number.address
+        ));
+    } else {
+        output.push_str("    fields: None,\n");
     }
-    output.push_str(&format!(
-        "    customer_id: {},\n",
-        format_address_field(&part.customer_id)
-    ));
-    output.push_str(&format!(
-        "    operation_number: {},\n",
-        format_address_field(&part.operation_number)
-    ));
-    output.push_str(&format!(
-        "    customer_option: {},\n",
-        format_address_field(&part.customer_option)
-    ));
-    output.push_str(&format!(
-        "    security: {},\n",
-        format_address_field(&part.security)
-    ));
-    output.push_str(&format!(
-        "    serial_number: {},\n",
-        format_address_field(&part.serial_number)
-    ));
     // Generate compatible_voltages
     let voltages_str: Vec<&str> = part
         .compatible_voltages

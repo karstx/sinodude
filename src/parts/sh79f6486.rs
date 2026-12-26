@@ -1,7 +1,7 @@
 // Auto-generated from GPT file for SH79F6486
 
 use super::{
-    AddressField, ChipType, CodeOptions, CustomBlock, OptionInfo, Options, Part, SectorSize,
+    ChipType, CodeOptions, CustomBlock, CustomerFields, OptionInfo, Options, Part, SectorSize,
     SecurityLevel, SecurityRecordFormat, Voltage,
 };
 use hex_literal::hex;
@@ -29,11 +29,13 @@ pub const PART: Part = Part {
     isp_size: 0,
     chip_version: 0,
     part_num_address: None,
-    customer_id: AddressField { address: 0x2000 },
-    operation_number: AddressField { address: 0x2004 },
-    customer_option: AddressField { address: 0x2006 },
-    security: AddressField { address: 0x200a },
-    serial_number: AddressField { address: 0x203c },
+    fields: Some(CustomerFields {
+        customer_id: 0x2000,
+        operation_number: 0x2004,
+        customer_option: 0x2006,
+        security: 0x200a,
+        serial_number: 0x203c,
+    }),
     compatible_voltages: &[Voltage::V5_0, Voltage::V3_3],
     options,
     security_record_format: SecurityRecordFormat::Record19,
